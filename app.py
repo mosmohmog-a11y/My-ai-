@@ -130,16 +130,18 @@ else:
             st.error("لم يتم العثور على نتائج بحث. جرب صياغة أخرى.")
         else:
             with st.spinner("📝 جاري تحليل المصادر وصياغة التقرير..."):
+                # --- الكشف البرمجي عن اللغة لإجبار النموذج ---
+                is_arabic = bool(re.search(r'[\u0600-\u06FF]', st.session_state.original_query))
+                target_lang = "Arabic" if is_arabic else "English"
+
                 prompt = f"""
                 You are a highly accurate scientific researcher. Your task is to answer the user's question in TWO distinct sections.
 
                 User's Original Query: "{st.session_state.original_query}"
                 
                 ⚠️ STRICT LANGUAGE RULE ⚠️
-                You MUST answer in the EXACT SAME LANGUAGE as the "User's Original Query". 
-                - If the original query is in English, you MUST write the entire response in English.
-                - If the original query is in Arabic, you MUST write the entire response in Arabic.
-                - Never mix languages.
+                You MUST write your entire response in **{target_lang}**.
+                Do not use any other language under any circumstances.
 
                 Here is the search context from the web:
                 --------------------
@@ -148,7 +150,7 @@ else:
                 
                 **Section 1: Answer based on Web Search**
                 - Answer using ONLY the provided search context.
-                - If the context does not contain the answer, explicitly state that.
+                - If the context does not contain the answer, explicitly state that in {target_lang}.
                 - Add a "📚 Sources:" section at the end of this part with the URLs used.
 
                 **Section 2: Assistant's Knowledge Add-on**
