@@ -39,16 +39,16 @@ def call_glm(messages):
 # --- دالة البحث في الويب (مجانية) ---
 def search_web(query):
     try:
-        results = DDGS().text(query, max_results=3) # جلب أفضل 3 نتائج
+        results = DDGS().text(query, max_results=3)
         if not results:
             return None
         
         context = ""
         for i, res in enumerate(results, 1):
-            context += f"المصدر {i}:\nالعنوان: {res.get('title')}\nالرابط: {res.get('href')}\nالمقتطف: {res.get('body')}\n\n"
+            context += f"Source {i}:\nTitle: {res.get('title')}\nURL: {res.get('href')}\nSnippet: {res.get('body')}\n\n"
         return context
     except Exception as e:
-        return f"حدث خطأ أثناء البحث: {e}"
+        return f"Search error: {e}"
 
 if not ACCOUNT_ID or not API_TOKEN:
     st.warning("⚠️ لم يتم إعداد مفاتيح API.")
@@ -115,7 +115,7 @@ else:
                 st.rerun()
 
     elif st.session_state.stage == 3:
-        st.write("### 3️⃣ التقرير النهائي (مبني على البحث في الويب)")
+        st.write("### 3️⃣ التقرير النهائي (بحث + إثراء معرفي)")
         
         agent_data = st.session_state.agent_analysis
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
@@ -123,7 +123,6 @@ else:
             st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(agent_data.get('keywords_en', []))}")
             st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
         
-        # --- تنفيذ البحث ---
         with st.spinner("🌐 جاري البحث في الإنترنت وجلب المصادر..."):
             search_context = search_web(st.session_state.distilled_query)
         
@@ -132,25 +131,36 @@ else:
         else:
             with st.spinner("📝 جاري تحليل المصادر وصياغة التقرير..."):
                 prompt = f"""
-                أنت باحث علمي محترف ودقيق جداً.
+                You are a highly accurate scientific researcher. Your task is to answer the user's question in TWO distinct sections.
+
+                User's Original Query: "{st.session_state.original_query}"
                 
-                سؤال المستخدم الأصلي (لتحديد لغة الإجابة): "{st.session_state.original_query}"
-                
-                لقد قمنا بالبحث في الإنترنت ووجدنا النصوص التالية من مصادر مختلفة:
+                ⚠️ STRICT LANGUAGE RULE ⚠️
+                You MUST answer in the EXACT SAME LANGUAGE as the "User's Original Query". 
+                - If the original query is in English, you MUST write the entire response in English.
+                - If the original query is in Arabic, you MUST write the entire response in Arabic.
+                - Never mix languages.
+
+                Here is the search context from the web:
                 --------------------
                 {search_context}
                 --------------------
                 
-                قواعد صارمة جداً (يجب الالتزام بها حرفياً):
-                1. أجب على سؤال المستخدم **بناءً على النصوص المرفقة أعلاه فقط**. 
-                2. إذا لم تجد الإجابة في النصوص، قل بوضوح: "لم أجد معلومات كافية في المصادر الحالية".
-                3. حدد لغة "سؤال المستخدم الأصلي". إذا كان عربياً، أجب بالعربية الفصحى. إذا كان إنجليزياً، أجب بالإنجليزية.
-                4. استخدم تنسيق Markdown (عناوين بحجم ## أو ###، نقاط، خط عريض). يُمنع منعاً باتاً استخدام عناوين ضخمة.
-                5. في نهاية الإجابة، أضف قسماً بعنوان "📚 المصادر:" واذكر فيه روابط المصادر (URLs) التي استخدمتها من النصوص أعلاه.
+                **Section 1: Answer based on Web Search**
+                - Answer using ONLY the provided search context.
+                - If the context does not contain the answer, explicitly state that.
+                - Add a "📚 Sources:" section at the end of this part with the URLs used.
+
+                **Section 2: Assistant's Knowledge Add-on**
+                - Add a new section titled "🧠 Additional Knowledge:" (if English) OR "🧠 إضافة معرفية من المساعد:" (if Arabic).
+                - Use your internal scientific knowledge to expand on the topic.
+                - Ensure it does NOT contradict Section 1.
+
+                Use Markdown formatting (##, ###, bold, bullet points). Do not use massive headings.
                 """
                 
                 final_answer = call_glm([
-                    {"role": "system", "content": "أنت باحث علمي دقيق. تعتمد فقط على النصوص المرفقة."},
+                    {"role": "system", "content": "You are a strict scientific researcher. Follow the language rules exactly."},
                     {"role": "user", "content": prompt}
                 ])
                 
