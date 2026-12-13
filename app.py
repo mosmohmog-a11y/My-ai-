@@ -9,6 +9,7 @@ st.title("🧠 المساعد العلمي المعرفي")
 
 # --- تهيئة حالة الجلسة ---
 if 'stage' not in st.session_state: st.session_state.stage = 1
+if 'original_query' not in st.session_state: st.session_state.original_query = ""
 if 'distilled_query' not in st.session_state: st.session_state.distilled_query = ""
 if 'clarification_question' not in st.session_state: st.session_state.clarification_question = ""
 if 'agent_analysis' not in st.session_state: st.session_state.agent_analysis = {}
@@ -20,7 +21,6 @@ MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/
 
 def call_glm(messages):
     headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
-    # إضافة temperature=0.1 لجعل النموذج دقيقاً وحرفياً في إجاباته
     payload = {"messages": messages, "temperature": 0.1}
     st.session_state.last_payload = json.dumps(payload, ensure_ascii=False, indent=2)
     
@@ -40,12 +40,14 @@ if not ACCOUNT_ID or not API_TOKEN:
 else:
     if st.session_state.stage == 1:
         st.write("### 1️⃣ اكتب استفسارك")
-        user_input = st.text_area("📝 اكتب سؤالك هنا:", height=100)
+        user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية):", height=100)
         
         if st.button("🚀 تحليل السؤال"):
             if user_input.strip() == "":
                 st.warning("الرجاء كتابة سؤال أولاً.")
             else:
+                st.session_state.original_query = user_input
+                
                 with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
                     prompt = f"""
                     أنت "الوكيل المركزي". المستخدم سأل: "{user_input}"
@@ -55,7 +57,7 @@ else:
                         "requires_clarification": true,
                         "clarification_question": "السؤال هنا أو null",
                         "intent": "المجال",
-                        "search_query": "البحث الدقيق",
+                        "search_query": "البحث الدقيق بالإنجليزية",
                         "keywords_en": ["k1", "k2"]
                     }}
                     """
@@ -65,7 +67,6 @@ else:
                     ])
                     
                     try:
-                        # استخدام Regex لاستخراج أول قوسين { } وما بينهما، لتجاهل أي كلام إضافي من النموذج
                         match = re.search(r'\{.*\}', response, re.DOTALL)
                         if match:
                             clean_json = match.group(0)
@@ -84,8 +85,6 @@ else:
                             st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح. حاول مرة أخرى.")
                     except Exception as e:
                         st.error("خطأ في فهم الاستجابة. حاول مرة أخرى.")
-                        with st.expander("عرض استجابة النموذج (للمطورين)"):
-                            st.text(response)
 
     elif st.session_state.stage == 2:
         st.write("### 2️⃣ توضيح إضافي")
@@ -95,6 +94,7 @@ else:
         
         if st.button("✅ تأكيد والمتابعة"):
             if user_clarification.strip() != "":
+                st.session_state.original_query += f" | توضيح: {user_clarification}"
                 st.session_state.distilled_query += f" | توضيح: {user_clarification}"
                 st.session_state.stage = 3
                 st.rerun()
@@ -105,24 +105,29 @@ else:
         agent_data = st.session_state.agent_analysis
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
             st.write(f"**المجال:** {agent_data.get('intent')}")
-            st.write(f"**الكلمات المفتاحية:** {', '.join(agent_data.get('keywords_en', []))}")
+            st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(agent_data.get('keywords_en', []))}")
             st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
         
         with st.spinner("📝 جاري صياغة التقرير..."):
             prompt = f"""
-            أجب على هذا السؤال المقطر بدقة:
-            "{st.session_state.distilled_query}"
-            المجال: {agent_data.get('intent')}
-            الكلمات المفتاحية: {', '.join(agent_data.get('keywords_en', []))}
+            أنت باحث علمي محترف ودقيق.
             
-            قواعد:
-            1. استخدم Markdown.
-            2. لا تخترع معلومات.
-            3. أضف قسم "المصادر المقترحة".
+            سؤال المستخدم الأصلي (لتحديد لغة الإجابة): "{st.session_state.original_query}"
+            السؤال العلمي المقطر (للبحث): "{st.session_state.distilled_query}"
+            
+            المجال: {agent_data.get('intent')}
+            الكلمات المفتاحية للبحث العلمي (استخدمها لضمان الدقة): {', '.join(agent_data.get('keywords_en', []))}
+            
+            قواعد صارمة جداً:
+            1. حدد لغة "سؤال المستخدم الأصلي". إذا كان عربياً، أجب بالعربية الفصحى. إذا كان إنجليزياً، أجب بالإنجليزية.
+            2. اعتمد على الكلمات المفتاحية الإنجليزية لضمان دقة المعلومات العلمية.
+            3. استخدم تنسيق Markdown (عناوين بحجم ## أو ###، نقاط، خط عريض). يُمنع منعاً باتاً استخدام عناوين ضخمة.
+            4. لا تخترع معلومات.
+            5. أضف قسم في النهاية بعنوان "📚 المصادر المقترحة".
             """
             
             final_answer = call_glm([
-                {"role": "system", "content": "أنت باحث علمي دقيق جداً."},
+                {"role": "system", "content": "أنت باحث علمي دقيق. تلتزم بلغة المستخدم وتنسيق Markdown."},
                 {"role": "user", "content": prompt}
             ])
             
@@ -135,6 +140,7 @@ else:
         st.divider()
         if st.button("🔙 بدء بحث جديد"):
             st.session_state.stage = 1
+            st.session_state.original_query = ""
             st.session_state.distilled_query = ""
             st.session_state.clarification_question = ""
             st.session_state.agent_analysis = {}
