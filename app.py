@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import json
 import re
+from duckduckgo_search import DDGS
 
 # إعدادات الصفحة
 st.set_page_config(page_title="المساعد العلمي المعرفي", page_icon="🧠", layout="wide")
@@ -32,8 +33,22 @@ def call_glm(messages):
             return result["result"]["choices"][0]["message"]["content"]
         return None
     except Exception as e:
-        st.error(f"خطأ في الاتصال: {e}")
+        st.error(f"خطأ في الاتصال بالنموذج: {e}")
         return None
+
+# --- دالة البحث في الويب (مجانية) ---
+def search_web(query):
+    try:
+        results = DDGS().text(query, max_results=3) # جلب أفضل 3 نتائج
+        if not results:
+            return None
+        
+        context = ""
+        for i, res in enumerate(results, 1):
+            context += f"المصدر {i}:\nالعنوان: {res.get('title')}\nالرابط: {res.get('href')}\nالمقتطف: {res.get('body')}\n\n"
+        return context
+    except Exception as e:
+        return f"حدث خطأ أثناء البحث: {e}"
 
 if not ACCOUNT_ID or not API_TOKEN:
     st.warning("⚠️ لم يتم إعداد مفاتيح API.")
@@ -100,7 +115,7 @@ else:
                 st.rerun()
 
     elif st.session_state.stage == 3:
-        st.write("### 3️⃣ التقرير النهائي")
+        st.write("### 3️⃣ التقرير النهائي (مبني على البحث في الويب)")
         
         agent_data = st.session_state.agent_analysis
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
@@ -108,34 +123,42 @@ else:
             st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(agent_data.get('keywords_en', []))}")
             st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
         
-        with st.spinner("📝 جاري صياغة التقرير..."):
-            prompt = f"""
-            أنت باحث علمي محترف ودقيق.
-            
-            سؤال المستخدم الأصلي (لتحديد لغة الإجابة): "{st.session_state.original_query}"
-            السؤال العلمي المقطر (للبحث): "{st.session_state.distilled_query}"
-            
-            المجال: {agent_data.get('intent')}
-            الكلمات المفتاحية للبحث العلمي (استخدمها لضمان الدقة): {', '.join(agent_data.get('keywords_en', []))}
-            
-            قواعد صارمة جداً:
-            1. حدد لغة "سؤال المستخدم الأصلي". إذا كان عربياً، أجب بالعربية الفصحى. إذا كان إنجليزياً، أجب بالإنجليزية.
-            2. اعتمد على الكلمات المفتاحية الإنجليزية لضمان دقة المعلومات العلمية.
-            3. استخدم تنسيق Markdown (عناوين بحجم ## أو ###، نقاط، خط عريض). يُمنع منعاً باتاً استخدام عناوين ضخمة.
-            4. لا تخترع معلومات.
-            5. أضف قسم في النهاية بعنوان "📚 المصادر المقترحة".
-            """
-            
-            final_answer = call_glm([
-                {"role": "system", "content": "أنت باحث علمي دقيق. تلتزم بلغة المستخدم وتنسيق Markdown."},
-                {"role": "user", "content": prompt}
-            ])
-            
-            st.success("✅ **النتيجة:**")
-            st.markdown(final_answer)
-            
-            with st.expander("🛠️ (للمطورين) عرض ما تم إرساله للنموذج (Payload)"):
-                st.code(st.session_state.last_payload, language="json")
+        # --- تنفيذ البحث ---
+        with st.spinner("🌐 جاري البحث في الإنترنت وجلب المصادر..."):
+            search_context = search_web(st.session_state.distilled_query)
+        
+        if not search_context:
+            st.error("لم يتم العثور على نتائج بحث. جرب صياغة أخرى.")
+        else:
+            with st.spinner("📝 جاري تحليل المصادر وصياغة التقرير..."):
+                prompt = f"""
+                أنت باحث علمي محترف ودقيق جداً.
+                
+                سؤال المستخدم الأصلي (لتحديد لغة الإجابة): "{st.session_state.original_query}"
+                
+                لقد قمنا بالبحث في الإنترنت ووجدنا النصوص التالية من مصادر مختلفة:
+                --------------------
+                {search_context}
+                --------------------
+                
+                قواعد صارمة جداً (يجب الالتزام بها حرفياً):
+                1. أجب على سؤال المستخدم **بناءً على النصوص المرفقة أعلاه فقط**. 
+                2. إذا لم تجد الإجابة في النصوص، قل بوضوح: "لم أجد معلومات كافية في المصادر الحالية".
+                3. حدد لغة "سؤال المستخدم الأصلي". إذا كان عربياً، أجب بالعربية الفصحى. إذا كان إنجليزياً، أجب بالإنجليزية.
+                4. استخدم تنسيق Markdown (عناوين بحجم ## أو ###، نقاط، خط عريض). يُمنع منعاً باتاً استخدام عناوين ضخمة.
+                5. في نهاية الإجابة، أضف قسماً بعنوان "📚 المصادر:" واذكر فيه روابط المصادر (URLs) التي استخدمتها من النصوص أعلاه.
+                """
+                
+                final_answer = call_glm([
+                    {"role": "system", "content": "أنت باحث علمي دقيق. تعتمد فقط على النصوص المرفقة."},
+                    {"role": "user", "content": prompt}
+                ])
+                
+                st.success("✅ **النتيجة:**")
+                st.markdown(final_answer)
+                
+                with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
+                    st.text(search_context)
         
         st.divider()
         if st.button("🔙 بدء بحث جديد"):
