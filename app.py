@@ -1,12 +1,13 @@
 import streamlit as st
 import requests
 import json
+import re
 
 # إعدادات الصفحة
 st.set_page_config(page_title="المساعد العلمي المعرفي", page_icon="🧠", layout="wide")
 st.title("🧠 المساعد العلمي المعرفي")
 
-# --- تهيئة حالة الجلسة (نحتفظ فقط بالمتغيرات المقطرة، وليس المحادثة) ---
+# --- تهيئة حالة الجلسة ---
 if 'stage' not in st.session_state: st.session_state.stage = 1
 if 'distilled_query' not in st.session_state: st.session_state.distilled_query = ""
 if 'clarification_question' not in st.session_state: st.session_state.clarification_question = ""
@@ -18,9 +19,9 @@ API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
 MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
 
 def call_glm(messages):
-    """دالة مساعدة: ترسل فقط الرسائل المحددة ولا تحتفظ بأي ذاكرة"""
     headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
-    payload = {"messages": messages}
+    # إضافة temperature=0.1 لجعل النموذج دقيقاً وحرفياً في إجاباته
+    payload = {"messages": messages, "temperature": 0.1}
     st.session_state.last_payload = json.dumps(payload, ensure_ascii=False, indent=2)
     
     try:
@@ -49,9 +50,9 @@ else:
                     prompt = f"""
                     أنت "الوكيل المركزي". المستخدم سأل: "{user_input}"
                     إذا كان السؤال غامضاً، صغ سؤالاً توضيحياً واحداً. إذا كان واضحاً، ضع null.
-                    أخرج JSON فقط:
+                    أخرج JSON فقط بهذا الشكل:
                     {{
-                        "requires_clarification": true/false, 
+                        "requires_clarification": true,
                         "clarification_question": "السؤال هنا أو null",
                         "intent": "المجال",
                         "search_query": "البحث الدقيق",
@@ -64,19 +65,27 @@ else:
                     ])
                     
                     try:
-                        clean_json = response.strip().replace("```json", "").replace("```", "")
-                        agent_data = json.loads(clean_json)
-                        st.session_state.agent_analysis = agent_data
-                        st.session_state.distilled_query = agent_data.get("search_query", user_input)
-                        
-                        if agent_data.get("requires_clarification") and agent_data.get("clarification_question"):
-                            st.session_state.clarification_question = agent_data["clarification_question"]
-                            st.session_state.stage = 2
+                        # استخدام Regex لاستخراج أول قوسين { } وما بينهما، لتجاهل أي كلام إضافي من النموذج
+                        match = re.search(r'\{.*\}', response, re.DOTALL)
+                        if match:
+                            clean_json = match.group(0)
+                            agent_data = json.loads(clean_json)
+                            
+                            st.session_state.agent_analysis = agent_data
+                            st.session_state.distilled_query = agent_data.get("search_query", user_input)
+                            
+                            if agent_data.get("requires_clarification") and agent_data.get("clarification_question") and str(agent_data.get("clarification_question")).lower() != "null":
+                                st.session_state.clarification_question = agent_data["clarification_question"]
+                                st.session_state.stage = 2
+                            else:
+                                st.session_state.stage = 3
+                            st.rerun()
                         else:
-                            st.session_state.stage = 3
-                        st.rerun()
-                    except:
+                            st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح. حاول مرة أخرى.")
+                    except Exception as e:
                         st.error("خطأ في فهم الاستجابة. حاول مرة أخرى.")
+                        with st.expander("عرض استجابة النموذج (للمطورين)"):
+                            st.text(response)
 
     elif st.session_state.stage == 2:
         st.write("### 2️⃣ توضيح إضافي")
@@ -122,7 +131,6 @@ else:
             
             with st.expander("🛠️ (للمطورين) عرض ما تم إرساله للنموذج (Payload)"):
                 st.code(st.session_state.last_payload, language="json")
-                st.caption("لاحظ أننا نرسل فقط السؤال المقطر، ولا نرسل المحادثة السابقة.")
         
         st.divider()
         if st.button("🔙 بدء بحث جديد"):
