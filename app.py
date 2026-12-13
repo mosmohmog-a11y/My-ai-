@@ -2,46 +2,132 @@ import streamlit as st
 import requests
 import json
 
-st.set_page_config(page_title="My AI Project", page_icon="🤖")
-st.title("My AI Assistant")
-st.write("Welcome! Type your question below.")
+# إعدادات الصفحة
+st.set_page_config(page_title="المساعد العلمي المعرفي", page_icon="🧠", layout="wide")
+st.title("🧠 المساعد العلمي المعرفي")
+
+# --- تهيئة حالة الجلسة (نحتفظ فقط بالمتغيرات المقطرة، وليس المحادثة) ---
+if 'stage' not in st.session_state: st.session_state.stage = 1
+if 'distilled_query' not in st.session_state: st.session_state.distilled_query = ""
+if 'clarification_question' not in st.session_state: st.session_state.clarification_question = ""
+if 'agent_analysis' not in st.session_state: st.session_state.agent_analysis = {}
+if 'last_payload' not in st.session_state: st.session_state.last_payload = ""
 
 ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
 API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
+
+def call_glm(messages):
+    """دالة مساعدة: ترسل فقط الرسائل المحددة ولا تحتفظ بأي ذاكرة"""
+    headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
+    payload = {"messages": messages}
+    st.session_state.last_payload = json.dumps(payload, ensure_ascii=False, indent=2)
+    
+    try:
+        response = requests.post(MODEL_URL, headers=headers, json=payload)
+        response.raise_for_status()
+        result = response.json()
+        if "result" in result and "choices" in result["result"]:
+            return result["result"]["choices"][0]["message"]["content"]
+        return None
+    except Exception as e:
+        st.error(f"خطأ في الاتصال: {e}")
+        return None
 
 if not ACCOUNT_ID or not API_TOKEN:
-    st.warning("API keys are not configured.")
+    st.warning("⚠️ لم يتم إعداد مفاتيح API.")
 else:
-    user_input = st.text_area("Enter your question here:", height=100)
-    
-    if st.button("Send Request"):
-        if user_input.strip() == "":
-            st.warning("Please enter a question.")
-        else:
-            with st.spinner("Analyzing..."):
-                url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
-                headers = {
-                    "Authorization": f"Bearer {API_TOKEN}",
-                    "Content-Type": "application/json"
-                }
-                payload = {
-                    "messages": [
-                        {"role": "user", "content": user_input}
-                    ]
-                }
-                
-                try:
-                    response = requests.post(url, headers=headers, json=payload)
-                    response.raise_for_status()
-                    result = response.json()
+    if st.session_state.stage == 1:
+        st.write("### 1️⃣ اكتب استفسارك")
+        user_input = st.text_area("📝 اكتب سؤالك هنا:", height=100)
+        
+        if st.button("🚀 تحليل السؤال"):
+            if user_input.strip() == "":
+                st.warning("الرجاء كتابة سؤال أولاً.")
+            else:
+                with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
+                    prompt = f"""
+                    أنت "الوكيل المركزي". المستخدم سأل: "{user_input}"
+                    إذا كان السؤال غامضاً، صغ سؤالاً توضيحياً واحداً. إذا كان واضحاً، ضع null.
+                    أخرج JSON فقط:
+                    {{
+                        "requires_clarification": true/false, 
+                        "clarification_question": "السؤال هنا أو null",
+                        "intent": "المجال",
+                        "search_query": "البحث الدقيق",
+                        "keywords_en": ["k1", "k2"]
+                    }}
+                    """
+                    response = call_glm([
+                        {"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
+                        {"role": "user", "content": prompt}
+                    ])
                     
-                    if "result" in result and "choices" in result["result"]:
-                        answer = result["result"]["choices"][0]["message"]["content"]
-                        st.success("Response:")
-                        st.info(answer)
-                    else:
-                        st.error("No response found.")
-                        st.json(result)
+                    try:
+                        clean_json = response.strip().replace("```json", "").replace("```", "")
+                        agent_data = json.loads(clean_json)
+                        st.session_state.agent_analysis = agent_data
+                        st.session_state.distilled_query = agent_data.get("search_query", user_input)
                         
-                except Exception as e:
-                    st.error(f"Error: {e}")
+                        if agent_data.get("requires_clarification") and agent_data.get("clarification_question"):
+                            st.session_state.clarification_question = agent_data["clarification_question"]
+                            st.session_state.stage = 2
+                        else:
+                            st.session_state.stage = 3
+                        st.rerun()
+                    except:
+                        st.error("خطأ في فهم الاستجابة. حاول مرة أخرى.")
+
+    elif st.session_state.stage == 2:
+        st.write("### 2️⃣ توضيح إضافي")
+        st.info(f"🤖 **الوكيل يسأل:** {st.session_state.clarification_question}")
+        
+        user_clarification = st.text_input("✍️ أجب لتوضيح ما تريده بالضبط:")
+        
+        if st.button("✅ تأكيد والمتابعة"):
+            if user_clarification.strip() != "":
+                st.session_state.distilled_query += f" | توضيح: {user_clarification}"
+                st.session_state.stage = 3
+                st.rerun()
+
+    elif st.session_state.stage == 3:
+        st.write("### 3️⃣ التقرير النهائي")
+        
+        agent_data = st.session_state.agent_analysis
+        with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
+            st.write(f"**المجال:** {agent_data.get('intent')}")
+            st.write(f"**الكلمات المفتاحية:** {', '.join(agent_data.get('keywords_en', []))}")
+            st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
+        
+        with st.spinner("📝 جاري صياغة التقرير..."):
+            prompt = f"""
+            أجب على هذا السؤال المقطر بدقة:
+            "{st.session_state.distilled_query}"
+            المجال: {agent_data.get('intent')}
+            الكلمات المفتاحية: {', '.join(agent_data.get('keywords_en', []))}
+            
+            قواعد:
+            1. استخدم Markdown.
+            2. لا تخترع معلومات.
+            3. أضف قسم "المصادر المقترحة".
+            """
+            
+            final_answer = call_glm([
+                {"role": "system", "content": "أنت باحث علمي دقيق جداً."},
+                {"role": "user", "content": prompt}
+            ])
+            
+            st.success("✅ **النتيجة:**")
+            st.markdown(final_answer)
+            
+            with st.expander("🛠️ (للمطورين) عرض ما تم إرساله للنموذج (Payload)"):
+                st.code(st.session_state.last_payload, language="json")
+                st.caption("لاحظ أننا نرسل فقط السؤال المقطر، ولا نرسل المحادثة السابقة.")
+        
+        st.divider()
+        if st.button("🔙 بدء بحث جديد"):
+            st.session_state.stage = 1
+            st.session_state.distilled_query = ""
+            st.session_state.clarification_question = ""
+            st.session_state.agent_analysis = {}
+            st.rerun()
