@@ -36,13 +36,10 @@ def call_glm(messages):
         st.error(f"خطأ في الاتصال بالنموذج: {e}")
         return None
 
-# --- دالة البحث في الويب (مجانية) ---
 def search_web(query):
     try:
         results = DDGS().text(query, max_results=3)
-        if not results:
-            return None
-        
+        if not results: return None
         context = ""
         for i, res in enumerate(results, 1):
             context += f"Source {i}:\nTitle: {res.get('title')}\nURL: {res.get('href')}\nSnippet: {res.get('body')}\n\n"
@@ -62,7 +59,6 @@ else:
                 st.warning("الرجاء كتابة سؤال أولاً.")
             else:
                 st.session_state.original_query = user_input
-                
                 with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
                     prompt = f"""
                     أنت "الوكيل المركزي". المستخدم سأل: "{user_input}"
@@ -80,13 +76,11 @@ else:
                         {"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
                         {"role": "user", "content": prompt}
                     ])
-                    
                     try:
                         match = re.search(r'\{.*\}', response, re.DOTALL)
                         if match:
                             clean_json = match.group(0)
                             agent_data = json.loads(clean_json)
-                            
                             st.session_state.agent_analysis = agent_data
                             st.session_state.distilled_query = agent_data.get("search_query", user_input)
                             
@@ -97,16 +91,14 @@ else:
                                 st.session_state.stage = 3
                             st.rerun()
                         else:
-                            st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح. حاول مرة أخرى.")
+                            st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح.")
                     except Exception as e:
-                        st.error("خطأ في فهم الاستجابة. حاول مرة أخرى.")
+                        st.error("خطأ في فهم الاستجابة.")
 
     elif st.session_state.stage == 2:
         st.write("### 2️⃣ توضيح إضافي")
         st.info(f"🤖 **الوكيل يسأل:** {st.session_state.clarification_question}")
-        
         user_clarification = st.text_input("✍️ أجب لتوضيح ما تريده بالضبط:")
-        
         if st.button("✅ تأكيد والمتابعة"):
             if user_clarification.strip() != "":
                 st.session_state.original_query += f" | توضيح: {user_clarification}"
@@ -115,8 +107,7 @@ else:
                 st.rerun()
 
     elif st.session_state.stage == 3:
-        st.write("### 3️⃣ التقرير النهائي (بحث + إثراء معرفي)")
-        
+        st.write("### 3️⃣ التقرير النهائي (إثراء معرفي + بحث)")
         agent_data = st.session_state.agent_analysis
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
             st.write(f"**المجال:** {agent_data.get('intent')}")
@@ -127,42 +118,64 @@ else:
             search_context = search_web(st.session_state.distilled_query)
         
         if not search_context:
-            st.error("لم يتم العثور على نتائج بحث. جرب صياغة أخرى.")
+            st.error("لم يتم العثور على نتائج بحث.")
         else:
             with st.spinner("📝 جاري تحليل المصادر وصياغة التقرير..."):
-                # --- الكشف البرمجي عن اللغة لإجبار النموذج ---
                 is_arabic = bool(re.search(r'[\u0600-\u06FF]', st.session_state.original_query))
-                target_lang = "Arabic" if is_arabic else "English"
-
-                prompt = f"""
-                You are a highly accurate scientific researcher. Your task is to answer the user's question in TWO distinct sections.
-
-                User's Original Query: "{st.session_state.original_query}"
                 
-                ⚠️ STRICT LANGUAGE RULE ⚠️
-                You MUST write your entire response in **{target_lang}**.
-                Do not use any other language under any circumstances.
+                if is_arabic:
+                    prompt = f"""
+                    أنت باحث علمي محترف ودقيق جداً.
+                    سؤال المستخدم: "{st.session_state.original_query}"
+                    
+                    ⚠️ قاعدة صارمة جداً: يجب أن تكتب إجابتك باللغة **العربية** فقط. لا تستخدم أي لغة أخرى.
+                    
+                    سياق البحث من الويب:
+                    --------------------
+                    {search_context}
+                    --------------------
+                    
+                    **القسم الأول: 🧠 إضافة معرفية من المساعد**
+                    - استخدم معرفتك العلمية الخاصة لتوسيع الشرح والإجابة على سؤال المستخدم.
+                    - كن دقيقاً جداً في المصطلحات العلمية (لا تخلط بين اللحاء Phloem والكامبيوم Cambium والكورك Cork).
+                    
+                    **القسم الثاني: الإجابة بناءً على البحث**
+                    - أجب على سؤال المستخدم **بناءً على النصوص المرفقة أعلاه فقط**.
+                    - إذا لم تجد إجابة، اكتب فقط: "عذراً، لم أجد معلومات مباشرة في المصادر." (ولا تضف أي كلمات أخرى).
+                    - أضف قسم بعنوان "📚 المصادر:" واذكر فيه الروابط المستخدمة.
+                    - تأكد ألا تتعارض المعلومات هنا مع القسم الأول.
+                    
+                    استخدم تنسيق Markdown (عناوين ## أو ###، نقاط، خط عريض).
+                    """
+                    system_msg = "أنت باحث علمي دقيق. تلتزم باللغة العربية وتنسيق Markdown."
+                else:
+                    prompt = f"""
+                    You are a highly accurate scientific researcher.
+                    User's Query: "{st.session_state.original_query}"
+                    
+                    ⚠️ STRICT RULE: You MUST write your entire response in **English**. Do not use any other language.
+                    
+                    Search Context:
+                    --------------------
+                    {search_context}
+                    --------------------
+                    
+                    **Section 1: 🧠 Assistant's Knowledge Add-on**
+                    - Use your internal scientific knowledge to expand on the topic and answer the user's question.
+                    - Be strictly accurate with scientific terms (do not confuse Phloem, Cambium, and Cork).
+                    
+                    **Section 2: Answer based on Web Search**
+                    - Answer using ONLY the provided search context.
+                    - If no answer is found, write ONLY: "Sorry, I could not find direct information in the sources."
+                    - Add a "📚 Sources:" section at the end with the URLs used.
+                    - Ensure this section does not contradict Section 1.
+                    
+                    Use Markdown formatting (##, ###, bold, bullet points).
+                    """
+                    system_msg = "You are a strict scientific researcher. You must answer in English and use Markdown."
 
-                Here is the search context from the web:
-                --------------------
-                {search_context}
-                --------------------
-                
-                **Section 1: Answer based on Web Search**
-                - Answer using ONLY the provided search context.
-                - If the context does not contain the answer, explicitly state that in {target_lang}.
-                - Add a "📚 Sources:" section at the end of this part with the URLs used.
-
-                **Section 2: Assistant's Knowledge Add-on**
-                - Add a new section titled "🧠 Additional Knowledge:" (if English) OR "🧠 إضافة معرفية من المساعد:" (if Arabic).
-                - Use your internal scientific knowledge to expand on the topic.
-                - Ensure it does NOT contradict Section 1.
-
-                Use Markdown formatting (##, ###, bold, bullet points). Do not use massive headings.
-                """
-                
                 final_answer = call_glm([
-                    {"role": "system", "content": "You are a strict scientific researcher. Follow the language rules exactly."},
+                    {"role": "system", "content": system_msg},
                     {"role": "user", "content": prompt}
                 ])
                 
