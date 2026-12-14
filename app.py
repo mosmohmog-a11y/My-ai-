@@ -2,7 +2,7 @@ import streamlit as st
 import requests
 import json
 import re
-from duckduckgo_search import DDGS
+from scoutlet import search_sync
 
 # إعدادات الصفحة
 st.set_page_config(page_title="المساعد العلمي المعرفي", page_icon="🧠", layout="wide")
@@ -36,13 +36,19 @@ def call_glm(messages):
         st.error(f"خطأ في الاتصال بالنموذج: {e}")
         return None
 
+# --- دالة البحث الجديدة باستخدام scoutlet ---
 def search_web(query):
     try:
-        results = DDGS().text(query, max_results=3)
-        if not results: return None
+        # نطلب البحث في الفئات العامة والأخبار والعلوم
+        response = search_sync(query, categories=["general", "news", "science"])
+        
+        if not response or not response.results:
+            return None
+        
         context = ""
-        for i, res in enumerate(results, 1):
-            context += f"Source {i}:\nTitle: {res.get('title')}\nURL: {res.get('href')}\nSnippet: {res.get('body')}\n\n"
+        # نأخذ أفضل 5 نتائج (مرتبة مسبقاً بواسطة scoutlet)
+        for i, res in enumerate(response.results[:5], 1):
+            context += f"Source {i}:\nTitle: {res.title}\nURL: {res.url}\nSnippet: {res.content[:500]}\n\n"
         return context
     except Exception as e:
         return f"Search error: {e}"
@@ -107,7 +113,7 @@ else:
                 st.rerun()
 
     elif st.session_state.stage == 3:
-        st.write("### 3️⃣ التقرير النهائي (إثراء معرفي + بحث)")
+        st.write("### 3️⃣ التقرير النهائي (بحث + إثراء معرفي)")
         agent_data = st.session_state.agent_analysis
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
             st.write(f"**المجال:** {agent_data.get('intent')}")
@@ -137,11 +143,11 @@ else:
                     
                     **القسم الأول: 🧠 إضافة معرفية من المساعد**
                     - استخدم معرفتك العلمية الخاصة لتوسيع الشرح والإجابة على سؤال المستخدم.
-                    - كن دقيقاً جداً في المصطلحات العلمية (لا تخلط بين اللحاء Phloem والكامبيوم Cambium والكورك Cork).
+                    - كن دقيقاً جداً في المصطلحات العلمية.
                     
                     **القسم الثاني: الإجابة بناءً على البحث**
                     - أجب على سؤال المستخدم **بناءً على النصوص المرفقة أعلاه فقط**.
-                    - إذا لم تجد إجابة، اكتب فقط: "عذراً، لم أجد معلومات مباشرة في المصادر." (ولا تضف أي كلمات أخرى).
+                    - إذا لم تجد إجابة، اكتب فقط: "عذراً، لم أجد معلومات مباشرة في المصادر."
                     - أضف قسم بعنوان "📚 المصادر:" واذكر فيه الروابط المستخدمة.
                     - تأكد ألا تتعارض المعلومات هنا مع القسم الأول.
                     
@@ -162,7 +168,7 @@ else:
                     
                     **Section 1: 🧠 Assistant's Knowledge Add-on**
                     - Use your internal scientific knowledge to expand on the topic and answer the user's question.
-                    - Be strictly accurate with scientific terms (do not confuse Phloem, Cambium, and Cork).
+                    - Be strictly accurate with scientific terms.
                     
                     **Section 2: Answer based on Web Search**
                     - Answer using ONLY the provided search context.
