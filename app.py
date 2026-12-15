@@ -3,20 +3,53 @@ import requests
 import json
 import re
 import time
+
 from scoutlet import search_sync
 
-# إعدادات الصفحة
+DDGS = None
+try:
+    from ddgs import DDGS as _DDGS
+    DDGS = _DDGS
+except ImportError:
+    try:
+        from duckduckgo_search import DDGS as _DDGS
+        DDGS = _DDGS
+    except ImportError:
+        DDGS = None
+
+trafilatura = None
+try:
+    import trafilatura as _trafilatura
+    trafilatura = _trafilatura
+except ImportError:
+    trafilatura = None
+
 st.set_page_config(page_title="المساعد العلمي المعرفي", page_icon="🧠", layout="wide")
 st.title("🧠 المساعد العلمي المعرفي")
 
-# مواقع أخبار الشرق الأوسط
 MIDDLE_EAST_NEWS_SITES = [
-    "site:aljazeera.net", "site:bbc.com/arabic", "site:alarabiya.net",
-    "site:reuters.com", "site:aawsat.com", "site:al-monitor.com",
-    "site:ahram.org.eg", "site:skynewsarabia.com", "site:middleeasteye.net",
+    "aljazeera.net", "bbc.com/arabic", "alarabiya.net",
+    "reuters.com", "aawsat.com", "al-monitor.com",
+    "ahram.org.eg", "skynewsarabia.com", "middleeasteye.net",
 ]
 
-# --- تهيئة حالة الجلسة ---
+TRUSTED_SOURCES = {
+    "medical": [
+        "pubmed.ncbi.nlm.nih.gov", "who.int", "cdc.gov",
+        "clevelandclinic.org", "mayoclinic.org", "drugs.com",
+        "fda.gov", "webmd.com", "msdmanuals.com"
+    ],
+    "science": [
+        "arxiv.org", "nature.com", "science.org",
+        "sciencedirect.com", "ncbi.nlm.nih.gov", "jstor.org"
+    ],
+    "news": MIDDLE_EAST_NEWS_SITES,
+}
+
+NEWS_KEYWORDS = ["news", "أخبار", "breaking", "عاجل", "عاجلة", "آخر الأخبار", "latest news", "أخبار اليوم"]
+MEDICAL_KEYWORDS = ["medical", "medicine", "disease", "symptom", "treatment", "drug", "medication", "patient", "clinical", "health", "diagnosis", "therapy", "dose", "dosage", "دواء", "مرض", "علاج", "جرعة", "طبي", "صحة", "أعراض"]
+SCIENCE_KEYWORDS = ["physics", "chemistry", "biology", "research", "study", "science", "scientific", "paper", "journal", "experiment", "theory", "فيزياء", "كيمياء", "أحياء", "بحث علمي", "دراسة", "علمي", "نظرية", "تجربة"]
+
 if 'stage' not in st.session_state: st.session_state.stage = 1
 if 'original_query' not in st.session_state: st.session_state.original_query = ""
 if 'distilled_query' not in st.session_state: st.session_state.distilled_query = ""
@@ -31,15 +64,14 @@ ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
 API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
 MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
 
+
 def call_glm(messages, temperature=0.2, max_retries=2):
-    """استدعاء النموذج مع زيادة وقت الانتظار ومحاولة إعادة"""
     headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
     payload = {"messages": messages, "temperature": temperature}
     st.session_state.last_payload = json.dumps(payload, ensure_ascii=False, indent=2)
 
     for attempt in range(max_retries):
         try:
-            # زيادة وقت الانتظار إلى 180 ثانية لحل مشكلة التوقف
             response = requests.post(MODEL_URL, headers=headers, json=payload, timeout=180)
             response.raise_for_status()
             data = response.json()
@@ -63,93 +95,247 @@ def call_glm(messages, temperature=0.2, max_retries=2):
             return None
     return None
 
+
 def _get_field(obj, *names):
     if isinstance(obj, dict):
         for n in names:
-            if n in obj and obj[n] is not None: return obj[n]
+            if n in obj and obj[n] is not None:
+                return obj[n]
     else:
         for n in names:
             val = getattr(obj, n, None)
-            if val is not None: return val
+            if val is not None:
+                return val
     return ""
 
+
 def _get_results(response):
-    if response is None: return []
-    if isinstance(response, dict): return response.get("results", [])
-    return getattr(response, "results", [])
+    if response is None:
+        return []
+    if isinstance(response, dict):
+        results = response.get("results", [])
+        return results if isinstance(results, list) else []
+    results = getattr(response, "results", [])
+    return results if isinstance(results, list) else []
+
 
 def _scoutlet_search(query, categories=None, time_range=None, language=None):
     kwargs = {}
-    if categories: kwargs["categories"] = categories
-    if time_range: kwargs["time_range"] = time_range
-    if language: kwargs["language"] = language
+    if categories:
+        kwargs["categories"] = categories
+    if time_range:
+        kwargs["time_range"] = time_range
+    if language:
+        kwargs["language"] = language
     try:
         return search_sync(query, timeout=15, **kwargs)
     except TypeError:
         try:
-            if categories: return search_sync(query, categories=categories)
+            if categories:
+                return search_sync(query, categories=categories)
             return search_sync(query)
         except TypeError:
             return search_sync(query)
 
-def search_web(query, keywords, intent="", is_arabic=False, detail_requested=False):
+
+def _normalize_results(raw_results):
+    out = []
+    for r in raw_results:
+        title = _get_field(r, "title")
+        url = _get_field(r, "url", "href", "link")
+        content = _get_field(r, "content", "body", "snippet", "description")
+        if not isinstance(content, str):
+            content = str(content)
+        if url:
+            out.append({"title": str(title), "url": str(url), "content": content})
+    return out
+
+
+def _scoutlet_results(query, categories, time_range, language):
     try:
-        intent_lower = (intent or "").lower()
-        query_lower = (query or "").lower()
-        news_keywords = ["news", "أخبار", "breaking", "عاجل", "عاجلة", "آخر الأخبار", "latest news"]
-        is_news = any(k in intent_lower or k in query_lower for k in news_keywords)
+        response = _scoutlet_search(query, categories=categories, time_range=time_range, language=language)
+        raw = _get_results(response)
+        return _normalize_results(raw)
+    except Exception:
+        return []
 
-        if is_news:
-            categories = ["news"]
-            time_range = "day"
-            sites_query = " OR ".join(MIDDLE_EAST_NEWS_SITES)
-            full_query = f"({query}) ({sites_query})"
-            language = "ar" if is_arabic else "en"
-        else:
-            categories = ["general", "news", "science"]
-            time_range = None
-            full_query = query
-            language = None
 
-        response = _scoutlet_search(full_query, categories=categories, time_range=time_range, language=language)
-        results = _get_results(response)
-        if not results: return None
+def _ddgs_results(query, max_results=5):
+    out = []
+    if DDGS is None:
+        return out
+    try:
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=max_results):
+                title = r.get("title", "")
+                url = r.get("href") or r.get("url", "")
+                body = r.get("body") or r.get("snippet", "")
+                if url:
+                    out.append({"title": title, "url": url, "content": body})
+    except Exception:
+        pass
+    return out
 
-        max_sentences = 5 if detail_requested else 4
-        fallback_len = 800 if detail_requested else 600
-        context = ""
 
-        for i, res in enumerate(results[:5], 1):
-            title = _get_field(res, "title")
-            url = _get_field(res, "url", "href", "link")
-            text = _get_field(res, "content", "body", "snippet", "description")
-            if not isinstance(text, str): text = str(text)
-            text = text.strip()
+def _dedupe_results(results):
+    seen = set()
+    out = []
+    for r in results:
+        url = str(r.get("url", "")).strip()
+        if not url:
+            continue
+        norm = url.split("#")[0].rstrip("/")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(r)
+    return out
 
-            sentences = re.split(r'(?<=[.!?؟])\s+', text)
-            scored_sentences = []
-            for sentence in sentences:
-                sentence = sentence.strip()
-                if len(sentence) < 15: continue
-                score = sum(1 for kw in keywords if kw and kw.lower() in sentence.lower())
-                scored_sentences.append((score, sentence))
 
-            scored_sentences.sort(key=lambda x: x[0], reverse=True)
-            top_sentences = [s[1] for s in scored_sentences[:max_sentences]]
-            core_text = " ".join(top_sentences).strip()
+def detect_category(intent, query):
+    text = f"{intent} {query}".lower()
+    if any(k in text for k in NEWS_KEYWORDS):
+        return "news"
+    if any(k in text for k in MEDICAL_KEYWORDS):
+        return "medical"
+    if any(k in text for k in SCIENCE_KEYWORDS):
+        return "science"
+    return "general"
 
-            if not core_text: core_text = text[:fallback_len]
-            context += f"Source {i}:\nTitle: {title}\nURL: {url}\nCore Snippet: {core_text}\n\n"
-        return context
-    except Exception as e:
-        return f"Search error: {e}"
+
+def _score_result(r, keywords, category):
+    text = (str(r.get("title", "")) + " " + str(r.get("content", ""))).lower()
+    score = sum(1 for kw in keywords if kw and kw.lower() in text)
+    url = str(r.get("url", ""))
+    if any(d in url for d in TRUSTED_SOURCES.get(category, [])):
+        score += 3
+    return score
+
+
+def get_web_results(query, keywords, intent="", is_arabic=False):
+    category = detect_category(intent, query)
+    is_news = category == "news"
+
+    if is_news:
+        sites = " OR ".join(f"site:{d}" for d in TRUSTED_SOURCES["news"])
+        full_query = f"({query}) ({sites})"
+        categories = ["news"]
+        time_range = "day"
+        language = "ar" if is_arabic else "en"
+    else:
+        full_query = query
+        categories = ["general", "science"] if category in ("medical", "science") else ["general", "news", "science"]
+        time_range = None
+        language = None
+
+    results = _scoutlet_results(full_query, categories, time_range, language)
+
+    if category in ("medical", "science"):
+        trusted = " OR ".join(f"site:{d}" for d in TRUSTED_SOURCES[category])
+        trusted_query = f"({query}) ({trusted})"
+        extra = _ddgs_results(trusted_query, max_results=5)
+        results = results + extra
+
+    if len(results) < 2:
+        results = results + _ddgs_results(full_query, max_results=5)
+
+    results = _dedupe_results(results)
+
+    if not is_news:
+        results.sort(key=lambda r: _score_result(r, keywords, category), reverse=True)
+
+    return results[:5], is_news, category
+
+
+def fetch_page_content(url, max_chars=1500):
+    text = ""
+    if trafilatura is not None:
+        try:
+            downloaded = trafilatura.fetch_url(url)
+            if downloaded:
+                extracted = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
+                if extracted:
+                    text = extracted.strip()
+        except Exception:
+            text = ""
+
+    if len(text) < 300:
+        try:
+            r = requests.get("https://r.jina.ai/" + url, timeout=20)
+            if r.status_code == 200 and len(r.text.strip()) > len(text):
+                text = r.text.strip()
+        except Exception:
+            pass
+
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text[:max_chars]
+
+
+def search_web(query, keywords, intent="", is_arabic=False, detail_requested=False):
+    results, is_news, category = get_web_results(query, keywords, intent, is_arabic)
+    if not results:
+        return None
+
+    context = ""
+    total_len = 0
+
+    for i, res in enumerate(results[:5], 1):
+        title = res.get("title", "")
+        url = res.get("url", "")
+        text = res.get("content", "")
+        if not isinstance(text, str):
+            text = str(text)
+        text = text.strip()
+
+        sentences = re.split(r'(?<=[.!?؟])\s+', text)
+        scored = []
+        for s in sentences:
+            s = s.strip()
+            if len(s) < 15:
+                continue
+            score = sum(1 for kw in keywords if kw and kw.lower() in s.lower())
+            scored.append((score, s))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        max_sent = 5 if detail_requested else 4
+        top_sent = [s[1] for s in scored[:max_sent]]
+        core = " ".join(top_sent).strip()
+        if not core:
+            core = text[: (800 if detail_requested else 600)]
+
+        page_text = ""
+        if not is_news and i <= (2 if detail_requested else 1):
+            page_text = fetch_page_content(url, 1500)
+
+        block = f"Source {i}:\nTitle: {title}\nURL: {url}\nCore Snippet: {core}\n"
+        if page_text:
+            block += f"Page Excerpt: {page_text}\n"
+        block += "\n"
+
+        if total_len + len(block) > 8000:
+            break
+        context += block
+        total_len += len(block)
+
+    return context
+
+
+def quick_search(query, max_results=3):
+    res = _ddgs_results(query, max_results=max_results)
+    if not res:
+        res = _scoutlet_results(query, ["general", "news", "science"], None, None)
+    res = _dedupe_results(res)
+    context = ""
+    for i, r in enumerate(res[:max_results], 1):
+        context += (
+            f"Source {i}:\nTitle: {r.get('title','')}\n"
+            f"URL: {r.get('url','')}\nSnippet: {str(r.get('content',''))[:400]}\n\n"
+        )
+    return context
+
 
 if not ACCOUNT_ID or not API_TOKEN:
     st.warning("⚠️ لم يتم إعداد مفاتيح API.")
 else:
-    # ==========================================
-    # المرحلة 1: استقبال السؤال
-    # ==========================================
     if st.session_state.stage == 1:
         st.write("### 1️⃣ اكتب استفسارك")
         user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية):", height=100)
@@ -160,7 +346,10 @@ else:
                 st.warning("الرجاء كتابة سؤال أولاً.")
             else:
                 st.session_state.original_query = user_input
-                detail_keywords = ["مفصل", "تفصيلي", "بالتفصيل", "شرح مفصل", "موسع", "detailed", "in detail", "in-depth", "elaborate", "comprehensive"]
+                detail_keywords = [
+                    "مفصل", "تفصيلي", "بالتفصيل", "شرح مفصل", "موسع",
+                    "detailed", "in detail", "in-depth", "elaborate", "comprehensive"
+                ]
                 auto_detail = any(k in user_input.lower() for k in detail_keywords)
                 st.session_state.detail_requested = bool(detail_checkbox or auto_detail)
 
@@ -177,7 +366,10 @@ else:
                         "keywords_en": ["k1", "k2"]
                     }}
                     """
-                    response = call_glm([{"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."}, {"role": "user", "content": prompt}])
+                    response = call_glm([
+                        {"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
+                        {"role": "user", "content": prompt}
+                    ])
 
                     if not response:
                         st.error("لم يتم الحصول على استجابة من النموذج.")
@@ -203,9 +395,6 @@ else:
                         except Exception:
                             st.error("خطأ في فهم استجابة الوكيل المركزي.")
 
-    # ==========================================
-    # المرحلة 2: التوضيح
-    # ==========================================
     elif st.session_state.stage == 2:
         st.write("### 2️⃣ توضيح إضافي")
         st.info(f"🤖 **الوكيل يسأل:** {st.session_state.clarification_question}")
@@ -220,9 +409,6 @@ else:
                 st.session_state.stage = 3
                 st.rerun()
 
-    # ==========================================
-    # المرحلة 3: التقرير النهائي والمحادثة
-    # ==========================================
     elif st.session_state.stage == 3:
         st.write("### 3️⃣ التقرير النهائي (إثراء معرفي + بحث)")
         agent_data = st.session_state.agent_analysis
@@ -235,12 +421,14 @@ else:
 
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', st.session_state.original_query))
 
-        # إذا لم تكن الإجابة الرئيسية موجودة، نقوم بجلبها
         if not st.session_state.main_answer:
             with st.spinner("🌐 جاري البحث في الإنترنت وجلب المصادر..."):
                 search_context = search_web(
-                    st.session_state.distilled_query, agent_data.get('keywords_en', []),
-                    intent=agent_data.get('intent', ''), is_arabic=is_arabic, detail_requested=st.session_state.detail_requested
+                    st.session_state.distilled_query,
+                    agent_data.get('keywords_en', []),
+                    intent=agent_data.get('intent', ''),
+                    is_arabic=is_arabic,
+                    detail_requested=st.session_state.detail_requested
                 )
 
             if not search_context or (isinstance(search_context, str) and search_context.startswith("Search error:")):
@@ -294,8 +482,11 @@ else:
                     """
                     system_msg = "You are a strict scientific researcher. Answer in English with Markdown following the requested detail level."
 
-                final_answer = call_glm([{"role": "system", "content": system_msg}, {"role": "user", "content": prompt}])
-                
+                final_answer = call_glm([
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": prompt}
+                ])
+
                 if final_answer:
                     st.session_state.main_answer = final_answer
                     st.success("✅ **النتيجة:**")
@@ -305,63 +496,69 @@ else:
 
                 with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
                     st.text(search_context)
-
         else:
-            # عرض الإجابة الرئيسية المحفوظة
             st.success("✅ **النتيجة:**")
             st.markdown(st.session_state.main_answer)
 
-        # ==========================================
-        # ميزة الدردشة التكميلية (تظهر فقط للشرح المفصل)
-        # ==========================================
         if st.session_state.detail_requested and st.session_state.main_answer:
             st.divider()
             st.write("### 💬 محادثة تكميلية (بناءً على التقرير أعلاه)")
-            
-            # عرض تاريخ المحادثة السابقة
+
             for message in st.session_state.chat_history:
                 with st.chat_message(message["role"]):
                     st.markdown(message["content"])
 
-            # مربع إدخال الدردشة
-            chat_prompt = st.chat_input("اكتب سؤالاً تكميلياً هنا...")
-            
+            placeholder = "اكتب سؤالاً تكميلياً هنا..." if is_arabic else "Type a follow-up question..."
+            chat_prompt = st.chat_input(placeholder)
+
             if chat_prompt:
-                # إضافة سؤال المستخدم للتاريخ
                 st.session_state.chat_history.append({"role": "user", "content": chat_prompt})
                 with st.chat_message("user"):
                     st.markdown(chat_prompt)
 
-                # صياغة الرد بناءً على الإجابة السابقة
+                search_requested = any(k in chat_prompt.lower() for k in ["ابحث", "بحث", "مصادر", "search", "look up", "web search"])
+                new_search_context = ""
+                if search_requested:
+                    with st.spinner("🌐 جاري البحث في الويب عن السؤال التكميلي..."):
+                        new_search_context = quick_search(chat_prompt)
+
+                recent_lines = []
+                for msg in st.session_state.chat_history[:-1][-4:]:
+                    content = msg["content"]
+                    if len(content) > 500:
+                        content = content[:500] + "..."
+                    recent_lines.append(f"{msg['role']}: {content}")
+                recent_chat = "\n".join(recent_lines)
+
+                main_for_chat = st.session_state.main_answer
+                if len(main_for_chat) > 6000:
+                    main_for_chat = main_for_chat[:6000] + "\n...(تم اختصار التقرير)"
+
                 with st.spinner("🤔 جاري التفكير في الإجابة..."):
                     if is_arabic:
-                        chat_system_msg = "أنت مساعد علمي خبير. أجب على السؤال التكميلي باللغة العربية بناءً على التقرير السابق."
-                        chat_prompt_text = f"""
-                        التقرير السابق الذي قدمته للمستخدم:
-                        \"\"\"{st.session_state.main_answer}\"\"\"
-                        
-                        سؤال المستخدم التكميلي الجديد:
-                        \"{chat_prompt}\"
-                        
-                        أجب على السؤال التكميلي بدقة وبالتفصيل، معتمداً على التقرير السابق. استخدم تنسيق Markdown.
-                        """
+                        sys = "أنت مساعد علمي خبير. تجيب بالعربية."
+                        if search_requested and new_search_context:
+                            search_part = f"\nنتائج بحث ويب جديدة عن السؤال التكميلي:\n{new_search_context}\n"
+                            instr = """أجب على السؤال التكميلي. إن وجدت الإجابة في نتائج البحث الجديدة فاعتمد عليها واذكر مصادرها، وإلا فاعتمد على التقرير السابق، وإن لم تجد فأجب من معرفتك العلمية الذاتية مع توضيح أن ذلك خارج التقرير."""
+                        else:
+                            search_part = ""
+                            instr = """أجب على السؤال التكميلي. أولاً اعتمد على التقرير السابق. إذا لم تجد الإجابة فيه، أجب من معرفتك العلمية الذاتية مع توضيح صراحة: (من المعرفة الذاتية خارج التقرير). استخدم Markdown."""
+                        chat_prompt_text = f"التقرير السابق:\n\"\"\"{main_for_chat}\"\"\"\n\nآخر الرسائل:\n{recent_chat}\n{search_part}\nالسؤال التكميلي: \"{chat_prompt}\"\n\n{instr}"
                     else:
-                        chat_system_msg = "You are an expert scientific assistant. Answer the follow-up question in English based on the previous report."
-                        chat_prompt_text = f"""
-                        Your previous report:
-                        \"\"\"{st.session_state.main_answer}\"\"\"
-                        
-                        User's new follow-up question:
-                        \"{chat_prompt}\"
-                        
-                        Answer the follow-up question accurately and in detail, based on the previous report. Use Markdown.
-                        """
+                        sys = "You are an expert scientific assistant. Answer in English."
+                        if search_requested and new_search_context:
+                            search_part = f"\nNew web search results for the follow-up:\n{new_search_context}\n"
+                            instr = """Answer the follow-up question. If the new search results contain the answer, rely on them and cite sources; otherwise rely on the previous report; if not found, answer from your internal scientific knowledge and clearly state that it is outside the report."""
+                        else:
+                            search_part = ""
+                            instr = """Answer the follow-up question. First rely on the previous report. If not found there, answer from your internal scientific knowledge and clearly state: (From internal knowledge, outside the report). Use Markdown."""
+                        chat_prompt_text = f"Previous report:\n\"\"\"{main_for_chat}\"\"\"\n\nRecent messages:\n{recent_chat}\n{search_part}\nFollow-up question: \"{chat_prompt}\"\n\n{instr}"
 
                     chat_response = call_glm([
-                        {"role": "system", "content": chat_system_msg},
+                        {"role": "system", "content": sys},
                         {"role": "user", "content": chat_prompt_text}
                     ])
-                    
+
                     if chat_response:
                         st.session_state.chat_history.append({"role": "assistant", "content": chat_response})
                         with st.chat_message("assistant"):
