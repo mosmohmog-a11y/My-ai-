@@ -1,3 +1,5 @@
 streamlit
 requests
 scoutlet
+ddgs
+trafilatura
