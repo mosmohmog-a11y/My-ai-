@@ -59,6 +59,8 @@ if 'last_payload' not in st.session_state: st.session_state.last_payload = ""
 if 'detail_requested' not in st.session_state: st.session_state.detail_requested = False
 if 'main_answer' not in st.session_state: st.session_state.main_answer = ""
 if 'chat_history' not in st.session_state: st.session_state.chat_history = []
+if 'search_context' not in st.session_state: st.session_state.search_context = ""
+if 'fetch_debug' not in st.session_state: st.session_state.fetch_debug = ""
 
 ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
 API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
@@ -249,35 +251,59 @@ def get_web_results(query, keywords, intent="", is_arabic=False):
 
 def fetch_page_content(url, max_chars=1500):
     text = ""
+    status_parts = []
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+    }
+
     if trafilatura is not None:
         try:
-            downloaded = trafilatura.fetch_url(url)
-            if downloaded:
-                extracted = trafilatura.extract(downloaded, include_comments=False, include_tables=False)
-                if extracted:
+            r = requests.get(url, headers=headers, timeout=20)
+            if r.status_code == 200:
+                extracted = trafilatura.extract(r.text, include_comments=False, include_tables=False)
+                if extracted and len(extracted.strip()) >= 300:
                     text = extracted.strip()
+                    status_parts.append("trafilatura: OK")
+                else:
+                    status_parts.append("trafilatura: short")
+            else:
+                status_parts.append(f"trafilatura: HTTP {r.status_code}")
         except Exception:
-            text = ""
+            status_parts.append("trafilatura: error")
+    else:
+        status_parts.append("trafilatura: not installed")
 
     if len(text) < 300:
         try:
-            r = requests.get("https://r.jina.ai/" + url, timeout=20)
-            if r.status_code == 200 and len(r.text.strip()) > len(text):
-                text = r.text.strip()
+            jr = requests.get("https://r.jina.ai/" + url, timeout=25)
+            if jr.status_code == 200:
+                jtext = jr.text.strip()
+                if len(jtext) > len(text):
+                    text = jtext
+                    status_parts.append("jina: OK" if len(text) >= 300 else "jina: short")
+                else:
+                    status_parts.append("jina: no improvement")
+            else:
+                status_parts.append(f"jina: HTTP {jr.status_code}")
         except Exception:
-            pass
+            status_parts.append("jina: error")
 
     text = re.sub(r'\s+', ' ', text).strip()
-    return text[:max_chars]
+    if len(text) < 50:
+        text = ""
+    return text[:max_chars], " | ".join(status_parts)
 
 
 def search_web(query, keywords, intent="", is_arabic=False, detail_requested=False):
     results, is_news, category = get_web_results(query, keywords, intent, is_arabic)
     if not results:
+        st.session_state.fetch_debug = ""
         return None
 
     context = ""
     total_len = 0
+    debug_records = []
 
     for i, res in enumerate(results[:5], 1):
         title = res.get("title", "")
@@ -304,7 +330,8 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
 
         page_text = ""
         if not is_news and i <= (2 if detail_requested else 1):
-            page_text = fetch_page_content(url, 1500)
+            page_text, fetch_status = fetch_page_content(url, 1500)
+            debug_records.append(f"Source {i}: {fetch_status}")
 
         block = f"Source {i}:\nTitle: {title}\nURL: {url}\nCore Snippet: {core}\n"
         if page_text:
@@ -316,6 +343,7 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
         context += block
         total_len += len(block)
 
+    st.session_state.fetch_debug = "\n".join(debug_records)
     return context
 
 
@@ -435,6 +463,8 @@ else:
                 st.warning("لم يتم العثور على نتائج بحث ويب كافية. سيتم الاعتماد على الإضافة المعرفية.")
                 search_context = "NO_SEARCH_RESULTS"
 
+            st.session_state.search_context = search_context
+
             with st.spinner("📝 جاري صياغة التقرير..."):
                 is_detailed = st.session_state.detail_requested
 
@@ -493,12 +523,18 @@ else:
                     st.markdown(final_answer)
                 else:
                     st.error("لم يتم الحصول على إجابة نهائية من النموذج.")
-
-                with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
-                    st.text(search_context)
         else:
             st.success("✅ **النتيجة:**")
             st.markdown(st.session_state.main_answer)
+
+        with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
+            if st.session_state.search_context:
+                st.text(st.session_state.search_context)
+                if st.session_state.fetch_debug:
+                    st.markdown("**تشخيص قراءة الصفحات (Fetch diagnostics):**")
+                    st.text(st.session_state.fetch_debug)
+            else:
+                st.text("لا توجد نصوص بحث محفوظة.")
 
         if st.session_state.detail_requested and st.session_state.main_answer:
             st.divider()
@@ -577,4 +613,6 @@ else:
             st.session_state.detail_requested = False
             st.session_state.main_answer = ""
             st.session_state.chat_history = []
+            st.session_state.search_context = ""
+            st.session_state.fetch_debug = ""
             st.rerun()
