@@ -3,3 +3,7 @@ requests
 scoutlet
 ddgs
 trafilatura
+pypdf
+python-docx
+pillow
+markdown
