@@ -3,6 +3,9 @@ import requests
 import json
 import re
 import time
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import markdown as _md
 
 from scoutlet import search_sync
 
@@ -61,17 +64,19 @@ if 'main_answer' not in st.session_state: st.session_state.main_answer = ""
 if 'chat_history' not in st.session_state: st.session_state.chat_history = []
 if 'search_context' not in st.session_state: st.session_state.search_context = ""
 if 'fetch_debug' not in st.session_state: st.session_state.fetch_debug = ""
+if 'scoutlet_failures' not in st.session_state: st.session_state.scoutlet_failures = 0
+if 'scoutlet_mode' not in st.session_state: st.session_state.scoutlet_mode = "active"
 
 ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
 API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
 MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
+VISION_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/meta/llama-3.2-11b-vision-instruct"
 
 
 def call_glm(messages, temperature=0.2, max_retries=2):
     headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
     payload = {"messages": messages, "temperature": temperature}
     st.session_state.last_payload = json.dumps(payload, ensure_ascii=False, indent=2)
-
     for attempt in range(max_retries):
         try:
             response = requests.post(MODEL_URL, headers=headers, json=payload, timeout=180)
@@ -96,6 +101,98 @@ def call_glm(messages, temperature=0.2, max_retries=2):
             st.error(f"خطأ في الاتصال: {e}")
             return None
     return None
+
+
+def describe_image(b64_string, mime_type="image/jpeg"):
+    if not API_TOKEN or not ACCOUNT_ID:
+        return None
+    headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
+    prompt = "استخرج جميع النصوص والعناصر المهمة من هذه الصورة بدقة، ووصف المحتوى باللغة العربية إذا لم يكن فيها نص."
+    try:
+        payload = {
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_string}"}}
+                ]
+            }]
+        }
+        r = requests.post(VISION_URL, headers=headers, json=payload, timeout=120)
+        if r.status_code == 200:
+            data = r.json()
+            res = data.get("result", {})
+            if isinstance(res, dict):
+                ch = res.get("choices")
+                if ch:
+                    return ch[0].get("message", {}).get("content")
+                if "response" in res:
+                    return res["response"]
+    except Exception:
+        pass
+    try:
+        payload = {"messages": [{"role": "user", "content": prompt}], "image": [b64_string]}
+        r = requests.post(VISION_URL, headers=headers, json=payload, timeout=120)
+        if r.status_code == 200:
+            data = r.json()
+            res = data.get("result", {})
+            if isinstance(res, dict) and "response" in res:
+                return res["response"]
+    except Exception:
+        pass
+    return None
+
+
+def extract_file_text(uploaded_file):
+    name = (uploaded_file.name or "").lower()
+    try:
+        if name.endswith(".txt"):
+            data = uploaded_file.read()
+            try:
+                return data.decode("utf-8")
+            except Exception:
+                return data.decode("utf-8", errors="ignore")
+        if name.endswith(".pdf"):
+            import io
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(uploaded_file.read()))
+            pages = []
+            for p in reader.pages[:30]:
+                try:
+                    pages.append(p.extract_text() or "")
+                except Exception:
+                    pass
+            return "\n".join(pages).strip()
+        if name.endswith(".docx"):
+            import io
+            from docx import Document
+            doc = Document(io.BytesIO(uploaded_file.read()))
+            return "\n".join(par.text for par in doc.paragraphs).strip()
+        if any(name.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")):
+            raw = uploaded_file.read()
+            b64 = base64.b64encode(raw).decode("utf-8")
+            ext = name.rsplit(".", 1)[-1]
+            mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
+            return describe_image(b64, mime) or ""
+    except Exception as e:
+        return f"[تعذر استخراج نص الملف: {e}]"
+    return ""
+
+
+def render_answer(text, is_arabic):
+    if not text:
+        return
+    if is_arabic:
+        try:
+            html = _md.markdown(text, extensions=["extra", "nl2br"])
+        except Exception:
+            html = text
+        st.markdown(
+            f'<div dir="rtl" style="text-align: right;">{html}</div>',
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(text)
 
 
 def _get_field(obj, *names):
@@ -123,12 +220,9 @@ def _get_results(response):
 
 def _scoutlet_search(query, categories=None, time_range=None, language=None):
     kwargs = {}
-    if categories:
-        kwargs["categories"] = categories
-    if time_range:
-        kwargs["time_range"] = time_range
-    if language:
-        kwargs["language"] = language
+    if categories: kwargs["categories"] = categories
+    if time_range: kwargs["time_range"] = time_range
+    if language: kwargs["language"] = language
     try:
         return search_sync(query, timeout=15, **kwargs)
     except TypeError:
@@ -154,26 +248,57 @@ def _normalize_results(raw_results):
 
 
 def _scoutlet_results(query, categories, time_range, language):
+    if st.session_state.scoutlet_mode == "offline":
+        return []
     try:
         response = _scoutlet_search(query, categories=categories, time_range=time_range, language=language)
         raw = _get_results(response)
-        return _normalize_results(raw)
+        results = _normalize_results(raw)
+        if results:
+            st.session_state.scoutlet_failures = 0
+            if st.session_state.scoutlet_mode != "active":
+                st.session_state.scoutlet_mode = "active"
+        return results
     except Exception:
+        st.session_state.scoutlet_failures += 1
+        if st.session_state.scoutlet_failures >= 2:
+            st.session_state.scoutlet_mode = "offline"
+        elif st.session_state.scoutlet_failures >= 1:
+            st.session_state.scoutlet_mode = "degraded"
         return []
 
 
-def _ddgs_results(query, max_results=5):
+def _ddgs_results(query, max_results=8, is_arabic=False, category="general"):
     out = []
     if DDGS is None:
         return out
+    region = "xa-ar" if is_arabic else "us-en"
     try:
         with DDGS() as ddgs:
-            for r in ddgs.text(query, max_results=max_results):
-                title = r.get("title", "")
-                url = r.get("href") or r.get("url", "")
-                body = r.get("body") or r.get("snippet", "")
-                if url:
-                    out.append({"title": title, "url": url, "content": body})
+            if category == "news":
+                it = ddgs.news(query, region=region, timelimit="d", max_results=max_results)
+                for r in it:
+                    title = r.get("title", "")
+                    url = r.get("url") or r.get("href", "")
+                    body = r.get("body", "")
+                    if url:
+                        out.append({
+                            "title": title, "url": url, "content": body,
+                            "date": r.get("date", ""), "source": r.get("source", "")
+                        })
+            else:
+                it = ddgs.text(
+                    query,
+                    backend="google, brave, yahoo",
+                    region=region,
+                    max_results=max_results
+                )
+                for r in it:
+                    title = r.get("title", "")
+                    url = r.get("href") or r.get("url", "")
+                    body = r.get("body") or r.get("snippet", "")
+                    if url:
+                        out.append({"title": title, "url": url, "content": body})
     except Exception:
         pass
     return out
@@ -214,49 +339,123 @@ def _score_result(r, keywords, category):
     return score
 
 
+def _build_query_variants(query, keywords):
+    variants = [query]
+    kw = [k for k in (keywords or []) if k][:3]
+    if kw:
+        kw_phrase = " ".join(kw)
+        if kw_phrase.lower() not in query.lower():
+            variants.append(f"{query} {kw_phrase}".strip())
+    q_lower = (query or "").lower()
+    if not any(t in q_lower for t in ["review", "guideline", "clinical", "systematic"]):
+        variants.append(f"{query} review OR guideline OR systematic review")
+    seen = set()
+    out = []
+    for v in variants:
+        k = v.lower().strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(v)
+    return out[:3]
+
+
+def _rrf_merge(result_lists, keywords, category, k=60):
+    scores = {}
+    kw_scores = {}
+    results_map = {}
+    for results in result_lists:
+        sorted_results = sorted(
+            results,
+            key=lambda r: _score_result(r, keywords, category),
+            reverse=True
+        )
+        for rank, r in enumerate(sorted_results, 1):
+            url = str(r.get("url", "")).strip()
+            if not url:
+                continue
+            norm = url.split("#")[0].rstrip("/")
+            rrf_add = 1 / (k + rank)
+            if norm in scores:
+                scores[norm] += rrf_add
+            else:
+                scores[norm] = rrf_add
+                results_map[norm] = r
+                kw_scores[norm] = _score_result(r, keywords, category)
+    combined = {n: scores[n] + (kw_scores.get(n, 0) * 0.01) for n in scores}
+    sorted_norms = sorted(combined.keys(), key=lambda x: combined[x], reverse=True)
+    return [results_map[n] for n in sorted_norms]
+
+
 def get_web_results(query, keywords, intent="", is_arabic=False):
     category = detect_category(intent, query)
     is_news = category == "news"
+    result_lists = []
+    results = []
 
     if is_news:
         sites = " OR ".join(f"site:{d}" for d in TRUSTED_SOURCES["news"])
         full_query = f"({query}) ({sites})"
-        categories = ["news"]
-        time_range = "day"
-        language = "ar" if is_arabic else "en"
-    else:
-        full_query = query
-        categories = ["general", "science"] if category in ("medical", "science") else ["general", "news", "science"]
-        time_range = None
-        language = None
+        results = _scoutlet_results(full_query, ["news"], "day", "ar" if is_arabic else "en")
+        if not results:
+            news_query = f"{query} أخبار" if is_arabic else f"{query} news"
+            results = _ddgs_results(news_query, max_results=8, is_arabic=is_arabic, category="news")
+            if not results:
+                results = _ddgs_results(query, max_results=8, is_arabic=is_arabic, category="news")
+        results = _dedupe_results(results)
+        results.sort(key=lambda r: _score_result(r, keywords, "news"), reverse=True)
+        return results[:5], True, "news"
 
-    results = _scoutlet_results(full_query, categories, time_range, language)
+    variants = _build_query_variants(query, keywords)
+    if st.session_state.scoutlet_mode == "offline":
+        extras = [f"{query} explained", f"{query} 2025"]
+        variants = list(dict.fromkeys(variants + extras))[:4]
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(variants)) as ex:
+            fs = [ex.submit(_ddgs_results, v, 6, is_arabic, category) for v in variants]
+            for f in fs:
+                try:
+                    r = f.result() or []
+                    if r:
+                        result_lists.append(r)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    categories = ["general", "science"] if category in ("medical", "science") else ["general", "news", "science"]
+    scoutlet_res = _scoutlet_results(query, categories, None, None)
+    if scoutlet_res:
+        result_lists.append(scoutlet_res)
 
     if category in ("medical", "science"):
         trusted = " OR ".join(f"site:{d}" for d in TRUSTED_SOURCES[category])
         trusted_query = f"({query}) ({trusted})"
-        extra = _ddgs_results(trusted_query, max_results=5)
-        results = results + extra
+        trusted_res = _ddgs_results(trusted_query, max_results=5, is_arabic=is_arabic, category=category)
+        if trusted_res:
+            result_lists.append(trusted_res)
 
-    if len(results) < 2:
-        results = results + _ddgs_results(full_query, max_results=5)
+    total = sum(len(rl) for rl in result_lists)
+    if total < 2:
+        fallback = _ddgs_results(query, max_results=8, is_arabic=is_arabic, category=category)
+        if fallback:
+            result_lists.append(fallback)
 
-    results = _dedupe_results(results)
+    if len(result_lists) > 1:
+        merged = _rrf_merge(result_lists, keywords, category)
+    elif result_lists:
+        merged = result_lists[0]
+    else:
+        merged = []
 
-    if not is_news:
-        results.sort(key=lambda r: _score_result(r, keywords, category), reverse=True)
-
-    return results[:5], is_news, category
+    merged = _dedupe_results(merged)
+    return merged[:5], is_news, category
 
 
 def fetch_page_content(url, max_chars=1500):
     text = ""
     status_parts = []
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
-    }
-
+    headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"}
     if trafilatura is not None:
         try:
             r = requests.get(url, headers=headers, timeout=20)
@@ -273,7 +472,6 @@ def fetch_page_content(url, max_chars=1500):
             status_parts.append("trafilatura: error")
     else:
         status_parts.append("trafilatura: not installed")
-
     if len(text) < 300:
         try:
             jr = requests.get("https://r.jina.ai/" + url, timeout=25)
@@ -288,7 +486,6 @@ def fetch_page_content(url, max_chars=1500):
                 status_parts.append(f"jina: HTTP {jr.status_code}")
         except Exception:
             status_parts.append("jina: error")
-
     text = re.sub(r'\s+', ' ', text).strip()
     if len(text) < 50:
         text = ""
@@ -300,11 +497,9 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
     if not results:
         st.session_state.fetch_debug = ""
         return None
-
     context = ""
     total_len = 0
     debug_records = []
-
     for i, res in enumerate(results[:5], 1):
         title = res.get("title", "")
         url = res.get("url", "")
@@ -312,7 +507,6 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
         if not isinstance(text, str):
             text = str(text)
         text = text.strip()
-
         sentences = re.split(r'(?<=[.!?؟])\s+', text)
         scored = []
         for s in sentences:
@@ -327,28 +521,24 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
         core = " ".join(top_sent).strip()
         if not core:
             core = text[: (800 if detail_requested else 600)]
-
         page_text = ""
         if not is_news and i <= (2 if detail_requested else 1):
             page_text, fetch_status = fetch_page_content(url, 1500)
             debug_records.append(f"Source {i}: {fetch_status}")
-
         block = f"Source {i}:\nTitle: {title}\nURL: {url}\nCore Snippet: {core}\n"
         if page_text:
             block += f"Page Excerpt: {page_text}\n"
         block += "\n"
-
         if total_len + len(block) > 8000:
             break
         context += block
         total_len += len(block)
-
     st.session_state.fetch_debug = "\n".join(debug_records)
     return context
 
 
-def quick_search(query, max_results=3):
-    res = _ddgs_results(query, max_results=max_results)
+def quick_search(query, max_results=3, is_arabic=False):
+    res = _ddgs_results(query, max_results=max_results, is_arabic=is_arabic, category="general")
     if not res:
         res = _scoutlet_results(query, ["general", "news", "science"], None, None)
     res = _dedupe_results(res)
@@ -367,23 +557,35 @@ else:
     if st.session_state.stage == 1:
         st.write("### 1️⃣ اكتب استفسارك")
         user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية):", height=100)
+        uploaded_file = st.file_uploader(
+            "📎 أرفق ملفاً اختيارياً (PDF / TXT / DOCX / صورة):",
+            type=["pdf", "txt", "docx", "png", "jpg", "jpeg", "webp", "gif", "bmp"]
+        )
+        if st.session_state.scoutlet_mode != "active":
+            st.info("ℹ️ البحث الأساسي (scoutlet) غير متاح حالياً؛ يُستخدم ddgs كبديل مجاني تلقائياً.")
         detail_checkbox = st.checkbox("📖 أريد شرحاً تفصيلياً وموسعاً (Detailed Explanation)")
-
         if st.button("🚀 تحليل السؤال"):
-            if user_input.strip() == "":
-                st.warning("الرجاء كتابة سؤال أولاً.")
+            file_text = ""
+            if uploaded_file is not None:
+                with st.spinner("📎 جاري استخراج محتوى الملف..."):
+                    file_text = extract_file_text(uploaded_file) or ""
+            q_text = user_input.strip()
+            if q_text == "" and not file_text:
+                st.warning("الرجاء كتابة سؤال أو إرفاق ملف.")
             else:
-                st.session_state.original_query = user_input
-                detail_keywords = [
-                    "مفصل", "تفصيلي", "بالتفصيل", "شرح مفصل", "موسع",
-                    "detailed", "in detail", "in-depth", "elaborate", "comprehensive"
-                ]
-                auto_detail = any(k in user_input.lower() for k in detail_keywords)
+                if q_text and file_text:
+                    effective_query = f"{q_text}\n\n---\nمحتوى الملف المرفق:\n{file_text[:4000]}"
+                elif file_text:
+                    effective_query = f"حلل محتوى الملف التالي وأجب عن استفساراته:\n{file_text[:4000]}"
+                else:
+                    effective_query = q_text
+                st.session_state.original_query = effective_query
+                detail_keywords = ["مفصل", "تفصيلي", "بالتفصيل", "شرح مفصل", "موسع", "detailed", "in detail", "in-depth", "elaborate", "comprehensive"]
+                auto_detail = any(k in effective_query.lower() for k in detail_keywords)
                 st.session_state.detail_requested = bool(detail_checkbox or auto_detail)
-
                 with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
                     prompt = f"""
-                    أنت "الوكيل المركزي". المستخدم سأل: "{user_input}"
+                    أنت "الوكيل المركزي". المستخدم سأل: "{effective_query[:3000]}"
                     إذا كان السؤال غامضاً، صغ سؤالاً توضيحياً واحداً. إذا كان واضحاً، ضع null.
                     أخرج JSON فقط بهذا الشكل:
                     {{
@@ -398,7 +600,6 @@ else:
                         {"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
                         {"role": "user", "content": prompt}
                     ])
-
                     if not response:
                         st.error("لم يتم الحصول على استجابة من النموذج.")
                     else:
@@ -408,8 +609,7 @@ else:
                                 clean_json = match.group(0)
                                 agent_data = json.loads(clean_json)
                                 st.session_state.agent_analysis = agent_data
-                                st.session_state.distilled_query = agent_data.get("search_query") or user_input
-
+                                st.session_state.distilled_query = agent_data.get("search_query") or q_text or "file analysis"
                                 clar_q = agent_data.get("clarification_question")
                                 requires = agent_data.get("requires_clarification")
                                 if requires and clar_q and str(clar_q).lower() != "null" and str(clar_q).strip() != "":
@@ -422,7 +622,6 @@ else:
                                 st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح.")
                         except Exception:
                             st.error("خطأ في فهم استجابة الوكيل المركزي.")
-
     elif st.session_state.stage == 2:
         st.write("### 2️⃣ توضيح إضافي")
         st.info(f"🤖 **الوكيل يسأل:** {st.session_state.clarification_question}")
@@ -436,21 +635,17 @@ else:
                 st.session_state.distilled_query += f" | توضيح: {user_clarification}"
                 st.session_state.stage = 3
                 st.rerun()
-
     elif st.session_state.stage == 3:
         st.write("### 3️⃣ التقرير النهائي (إثراء معرفي + بحث)")
         agent_data = st.session_state.agent_analysis
-
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
             st.write(f"**المجال:** {agent_data.get('intent')}")
             st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(agent_data.get('keywords_en', []))}")
             st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
             st.write(f"**مستوى التفصيل المطلوب:** {'مفصل وموسع' if st.session_state.detail_requested else 'عادي (مركز)'}")
-
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', st.session_state.original_query))
-
         if not st.session_state.main_answer:
-            with st.spinner("🌐 جاري البحث في الإنترنت وجلب المصادر..."):
+            with st.spinner("🌐 جاري البحث في الإنترنت (متعدد المصادر)..."):
                 search_context = search_web(
                     st.session_state.distilled_query,
                     agent_data.get('keywords_en', []),
@@ -458,16 +653,12 @@ else:
                     is_arabic=is_arabic,
                     detail_requested=st.session_state.detail_requested
                 )
-
             if not search_context or (isinstance(search_context, str) and search_context.startswith("Search error:")):
                 st.warning("لم يتم العثور على نتائج بحث ويب كافية. سيتم الاعتماد على الإضافة المعرفية.")
                 search_context = "NO_SEARCH_RESULTS"
-
             st.session_state.search_context = search_context
-
             with st.spinner("📝 جاري صياغة التقرير..."):
                 is_detailed = st.session_state.detail_requested
-
                 if is_arabic:
                     detail_rule = "⚠️ قاعدة الطول: المستخدم طلب شرحاً تفصيلياً موسعاً. قدّم إجابة مطولة وشاملة ومفصلة جداً." if is_detailed else "⚠️ قاعدة الطول: المستخدم لم يطلب شرحاً موسعاً. قدّم إجابة واضحة ودقيقة ومركزة."
                     prompt = f"""
@@ -511,23 +702,22 @@ else:
                     Use Markdown formatting (##, ###, bold, bullet points).
                     """
                     system_msg = "You are a strict scientific researcher. Answer in English with Markdown following the requested detail level."
-
                 final_answer = call_glm([
                     {"role": "system", "content": system_msg},
                     {"role": "user", "content": prompt}
                 ])
-
                 if final_answer:
                     st.session_state.main_answer = final_answer
                     st.success("✅ **النتيجة:**")
-                    st.markdown(final_answer)
+                    render_answer(final_answer, is_arabic)
                 else:
                     st.error("لم يتم الحصول على إجابة نهائية من النموذج.")
         else:
             st.success("✅ **النتيجة:**")
-            st.markdown(st.session_state.main_answer)
-
+            render_answer(st.session_state.main_answer, is_arabic)
         with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
+            if st.session_state.scoutlet_mode != "active":
+                st.warning(f"⚠️ حالة scoutlet: {st.session_state.scoutlet_mode} (عدد الإخفاقات: {st.session_state.scoutlet_failures})")
             if st.session_state.search_context:
                 st.text(st.session_state.search_context)
                 if st.session_state.fetch_debug:
@@ -535,29 +725,23 @@ else:
                     st.text(st.session_state.fetch_debug)
             else:
                 st.text("لا توجد نصوص بحث محفوظة.")
-
         if st.session_state.detail_requested and st.session_state.main_answer:
             st.divider()
             st.write("### 💬 محادثة تكميلية (بناءً على التقرير أعلاه)")
-
             for message in st.session_state.chat_history:
                 with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
-
+                    render_answer(message["content"], is_arabic)
             placeholder = "اكتب سؤالاً تكميلياً هنا..." if is_arabic else "Type a follow-up question..."
             chat_prompt = st.chat_input(placeholder)
-
             if chat_prompt:
                 st.session_state.chat_history.append({"role": "user", "content": chat_prompt})
                 with st.chat_message("user"):
-                    st.markdown(chat_prompt)
-
+                    render_answer(chat_prompt, is_arabic)
                 search_requested = any(k in chat_prompt.lower() for k in ["ابحث", "بحث", "مصادر", "search", "look up", "web search"])
                 new_search_context = ""
                 if search_requested:
                     with st.spinner("🌐 جاري البحث في الويب عن السؤال التكميلي..."):
-                        new_search_context = quick_search(chat_prompt)
-
+                        new_search_context = quick_search(chat_prompt, is_arabic=is_arabic)
                 recent_lines = []
                 for msg in st.session_state.chat_history[:-1][-4:]:
                     content = msg["content"]
@@ -565,11 +749,9 @@ else:
                         content = content[:500] + "..."
                     recent_lines.append(f"{msg['role']}: {content}")
                 recent_chat = "\n".join(recent_lines)
-
                 main_for_chat = st.session_state.main_answer
                 if len(main_for_chat) > 6000:
                     main_for_chat = main_for_chat[:6000] + "\n...(تم اختصار التقرير)"
-
                 with st.spinner("🤔 جاري التفكير في الإجابة..."):
                     if is_arabic:
                         sys = "أنت مساعد علمي خبير. تجيب بالعربية."
@@ -589,19 +771,16 @@ else:
                             search_part = ""
                             instr = """Answer the follow-up question. First rely on the previous report. If not found there, answer from your internal scientific knowledge and clearly state: (From internal knowledge, outside the report). Use Markdown."""
                         chat_prompt_text = f"Previous report:\n\"\"\"{main_for_chat}\"\"\"\n\nRecent messages:\n{recent_chat}\n{search_part}\nFollow-up question: \"{chat_prompt}\"\n\n{instr}"
-
                     chat_response = call_glm([
                         {"role": "system", "content": sys},
                         {"role": "user", "content": chat_prompt_text}
                     ])
-
                     if chat_response:
                         st.session_state.chat_history.append({"role": "assistant", "content": chat_response})
                         with st.chat_message("assistant"):
-                            st.markdown(chat_response)
+                            render_answer(chat_response, is_arabic)
                     else:
                         st.error("حدث خطأ أثناء الرد على السؤال التكميلي.")
-
         st.divider()
         if st.button("🔙 بدء بحث جديد"):
             st.session_state.stage = 1
@@ -615,4 +794,6 @@ else:
             st.session_state.chat_history = []
             st.session_state.search_context = ""
             st.session_state.fetch_debug = ""
+            st.session_state.scoutlet_failures = 0
+            st.session_state.scoutlet_mode = "active"
             st.rerun()
