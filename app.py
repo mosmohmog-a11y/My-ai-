@@ -674,7 +674,7 @@ def quick_search(query, max_results=3, is_arabic=False):
         st.warning("⚠️ لم يتم إعداد مفاتيح API.")
     else:
         if st.session_state.stage == 1:
-        st.write("### 1️⃣ اكتب استفسارك")
+            st.write("### 1️⃣ اكتب استفسارك")
         user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية) — أو الصق رابطاً مباشراً:", height=100)
         uploaded_file = st.file_uploader(
             "📎 أرفق ملفاً اختيارياً (PDF / TXT / DOCX / صورة):",
