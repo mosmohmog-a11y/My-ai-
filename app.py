@@ -49,9 +49,27 @@ TRUSTED_SOURCES = {
     "news": MIDDLE_EAST_NEWS_SITES,
 }
 
+RELIGIOUS_PRIORITY_SOURCES = ["islamweb.net", "dar-alifta.org", "azhar.eg"]
+
+RELIGIOUS_KEYWORDS = [
+    "حكم", "فتوى", "يجوز", "لا يجوز", "حلال", "حرام", "مكروه",
+    "صلاة", "صوم", "زكاة", "حج", "عمرة", "طلاق", "نكاح", "زواج",
+    "وضوء", "طهارة", "عبادة", "فقه", "شريعة", "حديث", "قرآن",
+    "تفسير", "مذهب", "مذاهب", "ديني", "دين", "إسلام", "إسلامي",
+    "islamic", "islam", "fiqh", "sharia", "fatwa", "halal",
+    "haram", "religion", "religious"
+]
+
 NEWS_KEYWORDS = ["news", "أخبار", "breaking", "عاجل", "عاجلة", "آخر الأخبار", "latest news", "أخبار اليوم"]
 MEDICAL_KEYWORDS = ["medical", "medicine", "disease", "symptom", "treatment", "drug", "medication", "patient", "clinical", "health", "diagnosis", "therapy", "dose", "dosage", "دواء", "مرض", "علاج", "جرعة", "طبي", "صحة", "أعراض"]
 SCIENCE_KEYWORDS = ["physics", "chemistry", "biology", "research", "study", "science", "scientific", "paper", "journal", "experiment", "theory", "فيزياء", "كيمياء", "أحياء", "بحث علمي", "دراسة", "علمي", "نظرية", "تجربة"]
+
+VET_ANIMAL_KEYWORDS = [
+    "piglet", "piglets", "swine", "porcine", "rat", "rats",
+    "mouse", "mice", "murine", "rabbit", "cattle", "bovine",
+    "poultry", "broiler", "veterinary", "animal model",
+    "weaning pigs", "pig model"
+]
 
 if 'stage' not in st.session_state: st.session_state.stage = 1
 if 'original_query' not in st.session_state: st.session_state.original_query = ""
@@ -66,11 +84,15 @@ if 'search_context' not in st.session_state: st.session_state.search_context = "
 if 'fetch_debug' not in st.session_state: st.session_state.fetch_debug = ""
 if 'scoutlet_failures' not in st.session_state: st.session_state.scoutlet_failures = 0
 if 'scoutlet_mode' not in st.session_state: st.session_state.scoutlet_mode = "active"
+if 'has_uploaded_file' not in st.session_state: st.session_state.has_uploaded_file = False
+if 'detected_url' not in st.session_state: st.session_state.detected_url = ""
+if 'search_cache' not in st.session_state: st.session_state.search_cache = {}
 
 ACCOUNT_ID = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
 API_TOKEN = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
 MODEL_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/zai-org/glm-4.7-flash"
 VISION_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/meta/llama-3.2-11b-vision-instruct"
+GRANITE_URL = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/run/@cf/ibm-granite/granite-4.0-h-micro"
 
 
 def call_glm(messages, temperature=0.2, max_retries=2):
@@ -103,43 +125,62 @@ def call_glm(messages, temperature=0.2, max_retries=2):
     return None
 
 
+def call_small_model(messages, temperature=0.2):
+    headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
+    payload = {"messages": messages, "temperature": temperature}
+    try:
+        response = requests.post(GRANITE_URL, headers=headers, json=payload, timeout=90)
+        response.raise_for_status()
+        data = response.json()
+        result = data.get("result", {})
+        if isinstance(result, dict):
+            choices = result.get("choices")
+            if choices:
+                return choices[0].get("message", {}).get("content")
+            if "response" in result:
+                return result["response"]
+        return None
+    except Exception:
+        return None
+
+
 def describe_image(b64_string, mime_type="image/jpeg"):
     if not API_TOKEN or not ACCOUNT_ID:
         return None
     headers = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
-    prompt = "استخرج جميع النصوص والعناصر المهمة من هذه الصورة بدقة، ووصف المحتوى باللغة العربية إذا لم يكن فيها نص."
-    try:
-        payload = {
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_string}"}}
-                ]
-            }]
-        }
-        r = requests.post(VISION_URL, headers=headers, json=payload, timeout=120)
-        if r.status_code == 200:
-            data = r.json()
-            res = data.get("result", {})
-            if isinstance(res, dict):
-                ch = res.get("choices")
-                if ch:
-                    return ch[0].get("message", {}).get("content")
-                if "response" in res:
-                    return res["response"]
-    except Exception:
-        pass
-    try:
-        payload = {"messages": [{"role": "user", "content": prompt}], "image": [b64_string]}
-        r = requests.post(VISION_URL, headers=headers, json=payload, timeout=120)
-        if r.status_code == 200:
-            data = r.json()
-            res = data.get("result", {})
-            if isinstance(res, dict) and "response" in res:
-                return res["response"]
-    except Exception:
-        pass
+    prompt = (
+        "اقرأ كل النصوص الظاهرة في الصورة حرفياً وبدقة، مع الحفاظ على ترتيبها. "
+        "أعد النص المستخرج فقط، دون شرح أو تعليق أو ترجمة أو وصف مشهد. "
+        "إذا كانت الصورة بلا نص، فاكتب: [لا يوجد نص في الصورة]."
+    )
+    data_uri = f"data:{mime_type};base64,{b64_string}"
+    payload = {
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_uri}}
+            ]
+        }],
+        "max_tokens": 1200
+    }
+    for attempt in range(3):
+        try:
+            r = requests.post(VISION_URL, headers=headers, json=payload, timeout=90)
+            if r.status_code == 200:
+                data = r.json()
+                res = data.get("result", {})
+                if isinstance(res, dict):
+                    ch = res.get("choices")
+                    if ch:
+                        out = ch[0].get("message", {}).get("content") or ""
+                        if out.strip():
+                            return out.strip()
+                    if "response" in res and str(res["response"]).strip():
+                        return str(res["response"]).strip()
+        except Exception:
+            pass
+        time.sleep(2)
     return None
 
 
@@ -173,7 +214,10 @@ def extract_file_text(uploaded_file):
             b64 = base64.b64encode(raw).decode("utf-8")
             ext = name.rsplit(".", 1)[-1]
             mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
-            return describe_image(b64, mime) or ""
+            out = describe_image(b64, mime)
+            if not out:
+                return "__VISION_FAILED__"
+            return out
     except Exception as e:
         return f"[تعذر استخراج نص الملف: {e}]"
     return ""
@@ -301,10 +345,9 @@ def _ddgs_results(query, max_results=8, is_arabic=False, category="general"):
                         out.append({"title": title, "url": url, "content": body})
     except Exception:
         pass
+
     return out
-
-
-def _dedupe_results(results):
+    def _dedupe_results(results):
     seen = set()
     out = []
     for r in results:
@@ -321,6 +364,8 @@ def _dedupe_results(results):
 
 def detect_category(intent, query):
     text = f"{intent} {query}".lower()
+    if any(k in text for k in RELIGIOUS_KEYWORDS):
+        return "religious"
     if any(k in text for k in NEWS_KEYWORDS):
         return "news"
     if any(k in text for k in MEDICAL_KEYWORDS):
@@ -330,12 +375,25 @@ def detect_category(intent, query):
     return "general"
 
 
+def _is_animal_study(r):
+    text = (str(r.get("title", "")) + " " + str(r.get("content", ""))).lower()
+    return any(v in text for v in VET_ANIMAL_KEYWORDS)
+
+
 def _score_result(r, keywords, category):
     text = (str(r.get("title", "")) + " " + str(r.get("content", ""))).lower()
     score = sum(1 for kw in keywords if kw and kw.lower() in text)
     url = str(r.get("url", ""))
     if any(d in url for d in TRUSTED_SOURCES.get(category, [])):
         score += 3
+    if category == "medical":
+        if any(v in text for v in VET_ANIMAL_KEYWORDS):
+            score -= 4
+    if category == "religious":
+        for i, src in enumerate(RELIGIOUS_PRIORITY_SOURCES):
+            if src in url:
+                score += (20 - i * 5)
+                break
     return score
 
 
@@ -386,11 +444,67 @@ def _rrf_merge(result_lists, keywords, category, k=60):
     return [results_map[n] for n in sorted_norms]
 
 
+def _extract_url(text):
+    if not text:
+        return None
+    m = re.findall(r'https?://[^\s<>"\')\]]+', text)
+    if m:
+        return m[0]
+    m = re.findall(r'(?:^|\s)(www\.[^\s<>"\')\]]+)', text)
+    if m:
+        return 'https://' + m[0]
+    return None
+
+
+def _is_weak_answer(answer):
+    if not answer or len(answer.strip()) < 100:
+        return True
+    weak_phrases = [
+        "لا أعرف", "لا أعلم", "لا تتوفر",
+        "لا توجد معلومات كافية", "I don't know",
+        "I'm not sure", "not enough information"
+    ]
+    if any(p in answer for p in weak_phrases):
+        return True
+    return False
+
+
+def _should_use_small_model(query, category, is_detailed, has_file):
+    if is_detailed or has_file:
+        return False
+    if category != "general":
+        return False
+    if len(query) > 120:
+        return False
+    complex_kw = ["قارن", "حلل", "compare", "analyze", "detailed", "in detail", "explain"]
+    if any(k in query.lower() for k in complex_kw):
+        return False
+    return True
+
+
 def get_web_results(query, keywords, intent="", is_arabic=False):
+    cache_key = f"{(query or '').strip().lower()}|{(intent or '').strip().lower()}|{is_arabic}"
+    if cache_key in st.session_state.search_cache:
+        r_list, r_news, r_cat = st.session_state.search_cache[cache_key]
+        return r_list, r_news, r_cat
+
     category = detect_category(intent, query)
     is_news = category == "news"
-    result_lists = []
-    results = []
+
+    if category == "religious":
+        other_sources = ["islamqa.info", "binbaz.org.sa", "alukah.net", "kalemtayeb.com"]
+        results = []
+        for src in RELIGIOUS_PRIORITY_SOURCES:
+            results.extend(_ddgs_results(f"site:{src} {query}", max_results=3, is_arabic=is_arabic, category="religious"))
+        others_q = " OR ".join(f"site:{s}" for s in other_sources)
+        results.extend(_ddgs_results(f"({query}) ({others_q})", max_results=4, is_arabic=is_arabic, category="religious"))
+        if len(results) < 3:
+            results.extend(_scoutlet_results(query, ["general"], None, "ar" if is_arabic else "en"))
+        results = _dedupe_results(results)
+        results.sort(key=lambda r: _score_result(r, keywords, "religious"), reverse=True)
+        result_tuple = (results[:5], False, "religious")
+        st.session_state.search_cache[cache_key] = result_tuple
+        return result_tuple
 
     if is_news:
         sites = " OR ".join(f"site:{d}" for d in TRUSTED_SOURCES["news"])
@@ -403,8 +517,11 @@ def get_web_results(query, keywords, intent="", is_arabic=False):
                 results = _ddgs_results(query, max_results=8, is_arabic=is_arabic, category="news")
         results = _dedupe_results(results)
         results.sort(key=lambda r: _score_result(r, keywords, "news"), reverse=True)
-        return results[:5], True, "news"
+        result_tuple = (results[:5], True, "news")
+        st.session_state.search_cache[cache_key] = result_tuple
+        return result_tuple
 
+    result_lists = []
     variants = _build_query_variants(query, keywords)
     if st.session_state.scoutlet_mode == "offline":
         extras = [f"{query} explained", f"{query} 2025"]
@@ -449,7 +566,9 @@ def get_web_results(query, keywords, intent="", is_arabic=False):
         merged = []
 
     merged = _dedupe_results(merged)
-    return merged[:5], is_news, category
+    result_tuple = (merged[:5], is_news, category)
+    st.session_state.search_cache[cache_key] = result_tuple
+    return result_tuple
 
 
 def fetch_page_content(url, max_chars=1500):
@@ -528,6 +647,8 @@ def search_web(query, keywords, intent="", is_arabic=False, detail_requested=Fal
         block = f"Source {i}:\nTitle: {title}\nURL: {url}\nCore Snippet: {core}\n"
         if page_text:
             block += f"Page Excerpt: {page_text}\n"
+        if category == "medical" and _is_animal_study(res):
+            block += "Note: This appears to be an animal study.\n"
         block += "\n"
         if total_len + len(block) > 8000:
             break
@@ -549,14 +670,12 @@ def quick_search(query, max_results=3, is_arabic=False):
             f"URL: {r.get('url','')}\nSnippet: {str(r.get('content',''))[:400]}\n\n"
         )
     return context
-
-
-if not ACCOUNT_ID or not API_TOKEN:
+    if not ACCOUNT_ID or not API_TOKEN:
     st.warning("⚠️ لم يتم إعداد مفاتيح API.")
 else:
     if st.session_state.stage == 1:
         st.write("### 1️⃣ اكتب استفسارك")
-        user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية):", height=100)
+        user_input = st.text_area("📝 اكتب سؤالك هنا (بالعربية أو الإنجليزية) — أو الصق رابطاً مباشراً:", height=100)
         uploaded_file = st.file_uploader(
             "📎 أرفق ملفاً اختيارياً (PDF / TXT / DOCX / صورة):",
             type=["pdf", "txt", "docx", "png", "jpg", "jpeg", "webp", "gif", "bmp"]
@@ -565,18 +684,31 @@ else:
             st.info("ℹ️ البحث الأساسي (scoutlet) غير متاح حالياً؛ يُستخدم ddgs كبديل مجاني تلقائياً.")
         detail_checkbox = st.checkbox("📖 أريد شرحاً تفصيلياً وموسعاً (Detailed Explanation)")
         if st.button("🚀 تحليل السؤال"):
+            st.session_state.has_uploaded_file = False
             file_text = ""
             if uploaded_file is not None:
                 with st.spinner("📎 جاري استخراج محتوى الملف..."):
-                    file_text = extract_file_text(uploaded_file) or ""
+                    raw_text = extract_file_text(uploaded_file) or ""
+                if raw_text == "__VISION_FAILED__":
+                    st.error("⚠️ تعذر قراءة الصورة (فشلت 3 محاولات). أعد رفع الصورة أو حاول مجدداً.")
+                    st.stop()
+                if not raw_text.strip():
+                    st.error("⚠️ لم يُستخرج أي نص من الملف (قد يكون PDF مصوراً أو صورة بلا نص).")
+                    st.stop()
+                file_text = raw_text
+                st.session_state.has_uploaded_file = True
+                st.success(f"✅ تم استخراج {len(file_text)} حرفاً من الملف/الصورة.")
             q_text = user_input.strip()
             if q_text == "" and not file_text:
                 st.warning("الرجاء كتابة سؤال أو إرفاق ملف.")
             else:
+                detected_url = _extract_url(q_text) if q_text and not file_text else None
+                st.session_state.detected_url = detected_url or ""
+                note = "\n\n[ملاحظة للمساعد: تم استخراج النص من الملف/الصورة أعلاه، فلا تطلب الصورة مرة أخرى.]"
                 if q_text and file_text:
-                    effective_query = f"{q_text}\n\n---\nمحتوى الملف المرفق:\n{file_text[:4000]}"
+                    effective_query = f"{q_text}\n\n---\nمحتوى الملف المرفق:\n{file_text[:4000]}{note}"
                 elif file_text:
-                    effective_query = f"حلل محتوى الملف التالي وأجب عن استفساراته:\n{file_text[:4000]}"
+                    effective_query = f"حلل محتوى الملف التالي وأجب عن استفساراته:\n{file_text[:4000]}{note}"
                 else:
                     effective_query = q_text
                 st.session_state.original_query = effective_query
@@ -609,7 +741,12 @@ else:
                                 clean_json = match.group(0)
                                 agent_data = json.loads(clean_json)
                                 st.session_state.agent_analysis = agent_data
-                                st.session_state.distilled_query = agent_data.get("search_query") or q_text or "file analysis"
+                                _intent = agent_data.get("intent", "")
+                                _initial_cat = detect_category(_intent, q_text)
+                                if _initial_cat == "religious":
+                                    st.session_state.distilled_query = q_text or "file analysis"
+                                else:
+                                    st.session_state.distilled_query = agent_data.get("search_query") or q_text or "file analysis"
                                 clar_q = agent_data.get("clarification_question")
                                 requires = agent_data.get("requires_clarification")
                                 if requires and clar_q and str(clar_q).lower() != "null" and str(clar_q).strip() != "":
@@ -638,21 +775,36 @@ else:
     elif st.session_state.stage == 3:
         st.write("### 3️⃣ التقرير النهائي (إثراء معرفي + بحث)")
         agent_data = st.session_state.agent_analysis
+        category = detect_category(agent_data.get('intent', ''), st.session_state.distilled_query)
         with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
             st.write(f"**المجال:** {agent_data.get('intent')}")
+            st.write(f"**الفئة المكتشفة:** {category}")
             st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(agent_data.get('keywords_en', []))}")
             st.write(f"**السؤال المقطر:** `{st.session_state.distilled_query}`")
             st.write(f"**مستوى التفصيل المطلوب:** {'مفصل وموسع' if st.session_state.detail_requested else 'عادي (مركز)'}")
+            if st.session_state.detected_url:
+                st.write(f"**رابط مباشر مكتشف:** {st.session_state.detected_url}")
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', st.session_state.original_query))
         if not st.session_state.main_answer:
-            with st.spinner("🌐 جاري البحث في الإنترنت (متعدد المصادر)..."):
-                search_context = search_web(
-                    st.session_state.distilled_query,
-                    agent_data.get('keywords_en', []),
-                    intent=agent_data.get('intent', ''),
-                    is_arabic=is_arabic,
-                    detail_requested=st.session_state.detail_requested
-                )
+            search_context = None
+            if st.session_state.detected_url:
+                with st.spinner("📄 جاري قراءة الصفحة المباشرة..."):
+                    page_text, fetch_status = fetch_page_content(st.session_state.detected_url, 4000)
+                if page_text and len(page_text) > 200:
+                    search_context = f"Source 1 (Direct URL - user provided):\nURL: {st.session_state.detected_url}\nPage Excerpt: {page_text}\n\n"
+                    st.session_state.fetch_debug = f"Direct URL: {fetch_status}"
+                else:
+                    st.warning(f"⚠️ تعذر قراءة الرابط المباشر ({fetch_status}). سيتم البحث في الويب بدلاً منه.")
+                    st.session_state.detected_url = ""
+            if not search_context:
+                with st.spinner("🌐 جاري البحث في الإنترنت (متعدد المصادر)..."):
+                    search_context = search_web(
+                        st.session_state.distilled_query,
+                        agent_data.get('keywords_en', []),
+                        intent=agent_data.get('intent', ''),
+                        is_arabic=is_arabic,
+                        detail_requested=st.session_state.detail_requested
+                    )
             if not search_context or (isinstance(search_context, str) and search_context.startswith("Search error:")):
                 st.warning("لم يتم العثور على نتائج بحث ويب كافية. سيتم الاعتماد على الإضافة المعرفية.")
                 search_context = "NO_SEARCH_RESULTS"
@@ -661,33 +813,48 @@ else:
                 is_detailed = st.session_state.detail_requested
                 if is_arabic:
                     detail_rule = "⚠️ قاعدة الطول: المستخدم طلب شرحاً تفصيلياً موسعاً. قدّم إجابة مطولة وشاملة ومفصلة جداً." if is_detailed else "⚠️ قاعدة الطول: المستخدم لم يطلب شرحاً موسعاً. قدّم إجابة واضحة ودقيقة ومركزة."
+                    religious_hint = """
+                    ⚠️ توجيه خاص للأسئلة الدينية:
+                    - أجب وفق الفهم الشرعي المعتمد عند أهل العلم المعتبرين.
+                    - استند إلى المصادر الموثوقة المرفقة (إسلام ويب، دار الإفتاء، الأزهر...).
+                    - إذا كان في المسألة خلاف فقهي، فاذكره بإيجاز.
+                    """ if category == "religious" else ""
                     prompt = f"""
                     أنت باحث علمي محترف ودقيق جداً.
                     سؤال المستخدم: "{st.session_state.original_query}"
                     ⚠️ قاعدة صارمة: يجب أن تكتب إجابتك باللغة **العربية** فقط.
                     {detail_rule}
+                    {religious_hint}
                     سياق البحث من الويب:
                     --------------------
                     {search_context}
                     --------------------
                     **القسم الأول: 🧠 إضافة معرفية من المساعد**
                     - قدّم الشرح العلمي الذي يجيب على سؤال المستخدم.
-                    - كن دقيقاً جداً في المصطلحات العلمية.
+                    - كن دقيقاً جداً في المصطلحات العلمية (أو الشرعية للأسئلة الدينية).
                     **القسم الثاني: الإجابة بناءً على البحث**
                     - استعرض النتائج المستخلصة من النصوص المرفقة أعلاه بشكل مترابط.
                     - إذا كان سياق البحث NO_SEARCH_RESULTS فاكتب: "لم يتم العثور على نتائج بحث ويب كافية."
                     - أضف قسم "📚 المصادر:" واذكر فيه الروابط (URLs) المستخدمة.
                     - تأكد ألا تتعارض المعلومات هنا مع القسم الأول.
+                    - إذا ظهر في المصادر تنبيه (animal study)، فأضف في نهاية الإجابة قسماً قصيراً بعنوان "🧪 دراسات حيوانية (للاستئناس)" واذكرها بإيجاز.
                     استخدم تنسيق Markdown (عناوين ## أو ###، نقاط، خط عريض).
                     """
                     system_msg = "أنت باحث علمي دقيق. تلتزم باللغة العربية وتنسيق Markdown وتتبع مستوى التفصيل المطلوب."
                 else:
                     detail_rule = "⚠️ DETAIL & LENGTH RULE: The user requested a detailed explanation. Provide a long, comprehensive, and thorough answer." if is_detailed else "⚠️ LENGTH RULE: The user did not request an extended explanation. Provide a clear, accurate, and focused answer."
+                    religious_hint = """
+                    ⚠️ Special guidance for religious questions:
+                    - Answer according to mainstream scholarly understanding.
+                    - Rely on the provided trusted sources (IslamWeb, Dar al-Ifta, Al-Azhar...).
+                    - If there is a juristic disagreement, mention it briefly.
+                    """ if category == "religious" else ""
                     prompt = f"""
                     You are a highly accurate scientific researcher.
                     User's Query: "{st.session_state.original_query}"
                     ⚠️ STRICT RULE: You MUST write your entire response in **English**.
                     {detail_rule}
+                    {religious_hint}
                     Search Context:
                     --------------------
                     {search_context}
@@ -699,13 +866,34 @@ else:
                     - If the context is NO_SEARCH_RESULTS, state: "No sufficient web search results were found."
                     - Add a "📚 Sources:" section at the end with the URLs used.
                     - Ensure this section does not contradict Section 1.
+                    - If any source is marked as an animal study, add a short section at the end titled "🧪 Animal Studies (for context)" and summarize them briefly.
                     Use Markdown formatting (##, ###, bold, bullet points).
                     """
                     system_msg = "You are a strict scientific researcher. Answer in English with Markdown following the requested detail level."
-                final_answer = call_glm([
-                    {"role": "system", "content": system_msg},
-                    {"role": "user", "content": prompt}
-                ])
+                use_small = _should_use_small_model(
+                    st.session_state.original_query,
+                    category,
+                    st.session_state.detail_requested,
+                    st.session_state.has_uploaded_file
+                )
+                final_answer = None
+                if use_small:
+                    st.info("⚡ سؤال بسيط — استخدام النموذج السريع لتوفير الحصة.")
+                    final_answer = call_small_model([
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": prompt}
+                    ])
+                    if final_answer is None or _is_weak_answer(final_answer):
+                        st.info("↗️ الإجابة غير كافية — تصعيد إلى النموذج الكبير.")
+                        final_answer = call_glm([
+                            {"role": "system", "content": system_msg},
+                            {"role": "user", "content": prompt}
+                        ])
+                else:
+                    final_answer = call_glm([
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": prompt}
+                    ])
                 if final_answer:
                     st.session_state.main_answer = final_answer
                     st.success("✅ **النتيجة:**")
@@ -715,6 +903,14 @@ else:
         else:
             st.success("✅ **النتيجة:**")
             render_answer(st.session_state.main_answer, is_arabic)
+        if st.session_state.main_answer:
+            st.download_button(
+                label="⬇️ تنزيل الإجابة (Markdown)",
+                data=st.session_state.main_answer,
+                file_name="ai_answer.md",
+                mime="text/markdown",
+                key="dl_main_answer"
+            )
         with st.expander("🛠️ (للمطورين) عرض النصوص التي تم جلبها من البحث"):
             if st.session_state.scoutlet_mode != "active":
                 st.warning(f"⚠️ حالة scoutlet: {st.session_state.scoutlet_mode} (عدد الإخفاقات: {st.session_state.scoutlet_failures})")
@@ -775,25 +971,33 @@ else:
                         {"role": "system", "content": sys},
                         {"role": "user", "content": chat_prompt_text}
                     ])
-                    if chat_response:
-                        st.session_state.chat_history.append({"role": "assistant", "content": chat_response})
-                        with st.chat_message("assistant"):
-                            render_answer(chat_response, is_arabic)
-                    else:
-                        st.error("حدث خطأ أثناء الرد على السؤال التكميلي.")
-        st.divider()
-        if st.button("🔙 بدء بحث جديد"):
-            st.session_state.stage = 1
-            st.session_state.original_query = ""
-            st.session_state.distilled_query = ""
-            st.session_state.clarification_question = ""
-            st.session_state.agent_analysis = {}
-            st.session_state.last_payload = ""
-            st.session_state.detail_requested = False
-            st.session_state.main_answer = ""
-            st.session_state.chat_history = []
-            st.session_state.search_context = ""
-            st.session_state.fetch_debug = ""
-            st.session_state.scoutlet_failures = 0
-            st.session_state.scoutlet_mode = "active"
-            st.rerun()
+           if chat_response:
+    st.session_state.chat_history.append({"role": "assistant", "content": chat_response})
+    with st.chat_message("assistant"):
+        render_answer(chat_response, is_arabic)
+           else:
+    st.error("حدث خطأ أثناء الرد على السؤال التكميلي.")         
+                        
+                                    
+                    
+            
+                
+st.divider()
+if st.button("🔙 بدء بحث جديد"):
+    st.session_state.stage = 1
+    st.session_state.original_query = ""
+    st.session_state.distilled_query = ""
+    st.session_state.clarification_question = ""
+    st.session_state.agent_analysis = {}
+    st.session_state.last_payload = ""
+    st.session_state.detail_requested = False
+    st.session_state.main_answer = ""
+    st.session_state.chat_history = []
+    st.session_state.search_context = ""
+    st.session_state.fetch_debug = ""
+    st.session_state.scoutlet_failures = 0
+    st.session_state.scoutlet_mode = "active"
+    st.session_state.has_uploaded_file = False
+    st.session_state.detected_url = ""
+    st.rerun()
+    
