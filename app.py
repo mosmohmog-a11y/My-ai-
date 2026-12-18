@@ -351,7 +351,7 @@ def _ddgs_results(query, max_results=8, is_arabic=False, category="general"):
         seen = set()
         out = []
         for r in results:
-        url = str(r.get("url", "")).strip()
+            url = str(r.get("url", "")).strip()
         if not url:
             continue
         norm = url.split("#")[0].rstrip("/")
