@@ -348,9 +348,9 @@ def _ddgs_results(query, max_results=8, is_arabic=False, category="general"):
 
     return out
     def _dedupe_results(results):
-    seen = set()
-    out = []
-    for r in results:
+        seen = set()
+        out = []
+        for r in results:
         url = str(r.get("url", "")).strip()
         if not url:
             continue
