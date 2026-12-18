@@ -359,7 +359,7 @@ def score(r, keywords, cat):
                 break
     return s
     def query_variants(query, keywords):
-    out = [query]
+        out = [query]
     kw = " ".join([k for k in (keywords or []) if k][:3])
     if kw and kw.lower() not in query.lower():
         out.append(f"{query} {kw}".strip())
