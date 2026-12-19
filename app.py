@@ -411,6 +411,16 @@ def search_news(query, keywords, ar):
     res.sort(key=lambda r: score(r, keywords, "news"), reverse=True)
     return res
 
+def query_variants(query, keywords):
+    out = [query]
+    kw = " ".join([k for k in (keywords or []) if k][:3])
+    if kw and kw.lower() not in query.lower():
+        out.append(f"{query} {kw}".strip())
+    if not any(t in query.lower() for t in ["review", "guideline", "clinical", "systematic"]):
+        out.append(f"{query} review OR guideline OR systematic review")
+    uniq = list(dict.fromkeys(v for v in out if v.strip()))
+    return uniq[:3]
+
 
 def search_general(query, keywords, ar, cat):
     variants = query_variants(query, keywords)
