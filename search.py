@@ -1,0 +1,446 @@
+"""
+search.py - البحث وبناء قائمة المصادر (الخطوة 3 ب).
+الديني: ترتيب صارم (إسلام ويب، دار الإفتاء، الأزهر، ثم الإضافي، ثم الشاملة).
+الطبي والعام والأخبار: دمج RRF ثم قراءة أعمق لأفضل المصادر.
+ملف جديد: لا يستدعيه app.py الحالي. يعتمد على sources.py و llm.py.
+"""
+from __future__ import annotations
+
+import copy
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Optional
+
+import streamlit as st
+
+import sources as S
+from llm import log_error
+
+try:
+    from scoutlet import search_sync
+except ImportError:
+    search_sync = None
+try:
+    from ddgs import DDGS
+except ImportError:
+    try:
+        from duckduckgo_search import DDGS
+    except ImportError:
+        DDGS = None
+
+NEWS_SITES = ["aljazeera.net", "bbc.com/arabic", "alarabiya.net", "reuters.com", "aawsat.com",
+              "al-monitor.com", "ahram.org.eg", "skynewsarabia.com", "middleeasteye.net"]
+TRUSTED = {
+    "medical": [d for d, _ in S.EVIDENCE_DOMAINS],
+    "science": ["arxiv.org", "nature.com", "science.org", "sciencedirect.com",
+                "ncbi.nlm.nih.gov", "jstor.org"],
+    "news": NEWS_SITES,
+    "general": ["wikipedia.org", "britannica.com", "plato.stanford.edu"],
+}
+KEYWORDS = {
+    "religious": ["حكم", "فتوى", "يجوز", "لا يجوز", "حلال", "حرام", "مكروه", "صلاة", "صوم", "زكاة",
+                  "حج", "عمرة", "طلاق", "نكاح", "زواج", "وضوء", "طهارة", "عبادة", "فقه", "شريعة",
+                  "حديث", "قرآن", "تفسير", "مذهب", "مذاهب", "ديني", "دين", "إسلام", "إسلامي",
+                  "islamic", "islam", "fiqh", "sharia", "fatwa", "halal", "haram", "religion", "religious"],
+    "news": ["news", "أخبار", "breaking", "عاجل", "عاجلة", "آخر الأخبار", "latest news", "أخبار اليوم"],
+    "medical": ["medical", "medicine", "disease", "symptom", "treatment", "drug", "medication", "patient",
+                "clinical", "health", "diagnosis", "therapy", "dose", "dosage", "دواء", "مرض", "علاج",
+                "جرعة", "طبي", "صحة", "أعراض"],
+    "science": ["physics", "chemistry", "biology", "research", "study", "science", "scientific", "paper",
+                "journal", "experiment", "theory", "فيزياء", "كيمياء", "أحياء", "بحث علمي", "دراسة",
+                "علمي", "نظرية", "تجربة"],
+}
+CONTEXT_BUDGET = 16000
+_REL_ORDER = {"search": 0, "referred": 1, "related": 2}
+
+
+def detect_category(intent: str, query: str) -> str:
+    text = f"{intent} {query}".lower()
+    for cat in ("religious", "news", "medical", "science"):
+        if any(k in text for k in KEYWORDS[cat]):
+            return cat
+    return "general"
+
+
+def extract_url(text: str) -> Optional[str]:
+    m = re.findall(r'https?://[^\s<>"\')\]]+', text or "")
+    if m:
+        return m[0]
+    m = re.findall(r'(?:^|\s)(www\.[^\s<>"\')\]]+)', text or "")
+    return "https://" + m[0] if m else None
+
+
+# ---------- أدوات التوازي (مع سياق Streamlit للخيوط) ----------
+def _pool(fn: Callable, items: list, workers: int = 6) -> list:
+    if not items:
+        return []
+    ctx, add = None, None
+    try:
+        from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+        ctx, add = get_script_run_ctx(), add_script_run_ctx
+    except Exception:  # noqa: BLE001
+        pass
+
+    def init() -> None:
+        if ctx is not None and add is not None:
+            add(threading.current_thread(), ctx)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items))), initializer=init) as ex:
+        return list(ex.map(fn, items))
+
+
+# ---------- محركات البحث ----------
+def _field(o: Any, *names: str) -> Any:
+    for n in names:
+        v = o.get(n) if isinstance(o, dict) else getattr(o, n, None)
+        if v is not None:
+            return v
+    return ""
+
+
+def dedupe(results: list[dict]) -> list[dict]:
+    seen, out = set(), []
+    for r in results:
+        url = str(r.get("url", "")).strip()
+        key = url.split("#")[0].rstrip("/")
+        if url and key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def scoutlet(query: str, categories=None, time_range=None, language=None) -> list[dict]:
+    if search_sync is None or st.session_state.get("scoutlet_mode") == "offline":
+        return []
+    kw = {k: v for k, v in dict(categories=categories, time_range=time_range, language=language).items() if v}
+    try:
+        try:
+            resp = search_sync(query, timeout=15, **kw)
+        except TypeError:
+            resp = search_sync(query)
+        raw = resp.get("results", []) if isinstance(resp, dict) else getattr(resp, "results", [])
+        out = [{"title": str(_field(r, "title")), "url": str(_field(r, "url", "href", "link")),
+                "content": str(_field(r, "content", "body", "snippet", "description"))}
+               for r in (raw if isinstance(raw, list) else [])]
+        return [r for r in out if r["url"]]
+    except Exception as e:  # noqa: BLE001
+        log_error(f"scoutlet: {e}")
+        fails = st.session_state.get("scoutlet_failures", 0) + 1
+        st.session_state["scoutlet_failures"] = fails
+        if fails >= 2:
+            st.session_state["scoutlet_mode"] = "offline"
+        return []
+
+
+def ddgs(query: str, n: int = 8, ar: bool = False, cat: str = "general") -> list[dict]:
+    if DDGS is None:
+        return []
+    region = "xa-ar" if ar else "us-en"
+    try:
+        with DDGS() as d:
+            if cat == "news":
+                it = d.news(query, region=region, timelimit="d", max_results=n)
+            else:
+                it = d.text(query, backend="google, brave, yahoo", region=region, max_results=n)
+            return [{"title": r.get("title", ""), "url": r.get("href") or r.get("url", ""),
+                     "content": r.get("body") or r.get("snippet", "")}
+                    for r in it if r.get("href") or r.get("url")]
+    except Exception as e:  # noqa: BLE001
+        log_error(f"ddgs: {e}")
+        return []
+
+
+def _text(r: dict) -> str:
+    return (str(r.get("title", "")) + " " + str(r.get("content", ""))).lower()
+
+
+def score(r: dict, keywords: list[str], cat: str) -> int:
+    s = sum(1 for k in keywords if k and k.lower() in _text(r))
+    url = str(r.get("url", ""))
+    if any(d in url for d in TRUSTED.get(cat, []) + TRUSTED["general"]):
+        s += 3
+    if cat == "medical" and S.is_animal_study(_text(r)):
+        s -= 4
+    return s
+
+
+def query_variants(query: str, keywords: list[str]) -> list[str]:
+    out = [query]
+    kw = " ".join([k for k in (keywords or []) if k][:3])
+    if kw and kw.lower() not in query.lower():
+        out.append(f"{query} {kw}".strip())
+    if not any(t in query.lower() for t in ["review", "guideline", "clinical", "systematic"]):
+        out.append(f"{query} review OR guideline OR systematic review")
+    return list(dict.fromkeys(v for v in out if v.strip()))[:3]
+
+
+def rrf_merge(lists: list[list[dict]], keywords: list[str], cat: str, k: int = 60) -> list[dict]:
+    rrf, kws, rmap = {}, {}, {}
+    for results in lists:
+        ranked = sorted(results, key=lambda r: score(r, keywords, cat), reverse=True)
+        for rank, r in enumerate(ranked, 1):
+            url = str(r.get("url", "")).strip()
+            if not url:
+                continue
+            n = url.split("#")[0].rstrip("/")
+            rrf[n] = rrf.get(n, 0) + 1 / (k + rank)
+            if n not in rmap:
+                rmap[n], kws[n] = r, score(r, keywords, cat)
+    order = sorted(rrf, key=lambda n: rrf[n] + kws[n] * 0.01, reverse=True)
+    return [rmap[n] for n in order]
+
+
+# ---------- بناء مصدر ----------
+def _mk(r: dict, **extra: Any) -> dict[str, Any]:
+    s = {"n": None, "url": str(r.get("url", "")).strip(), "title": str(r.get("title", "")).strip(),
+         "snippet": str(r.get("content", "")).strip(), "text": "", "site": "", "site_key": "",
+         "tier": "", "rank": 99, "kind": "page", "relation": "search", "parent": "",
+         "evidence": "", "animal": False, "group": 0, "in_context": True, "read": False}
+    s.update(extra)
+    return s
+
+
+def _terms(query: str, keywords: list[str]) -> list[str]:
+    return [t for t in [query] + list(keywords or []) if t]
+
+
+# ---------- الفرع الديني ----------
+def _religious_search(q: str, ar: bool, notices: list[str]) -> list[dict]:
+    pri = [s for s in S.RELIGIOUS_SITES if s["tier"] == "priority"]
+    extras = [s for s in S.RELIGIOUS_SITES if s["tier"] == "extra" and s["key"] != "shamela"]
+    jobs = [(f"site:{s['domain']} {q}", s["cap"] + 2) for s in pri]
+    jobs.append((f"({q}) (" + " OR ".join(f"site:{s['domain']}" for s in extras) + ")", 10))
+    jobs.append((f"site:shamela.ws {q}", 6))
+    lists = _pool(lambda j: ddgs(j[0], j[1], ar, "religious"), jobs, 5)
+    found: dict[str, list[dict]] = {}
+    for lst in lists:
+        for r in lst:
+            site = S.religious_site(r.get("url", ""))
+            if site:
+                found.setdefault(site["key"], []).append(r)
+    out: list[dict] = []
+    for site in S.RELIGIOUS_SITES:  # الترتيب الصارم
+        items = dedupe(found.get(site["key"], []))[:site["cap"]]
+        if not items and site["tier"] == "priority":
+            notices.append(f"لم يُرجع {site['name']} أي نتيجة لهذا السؤال.")
+        for r in items:
+            kind = "book" if (site["key"] == "shamela" and "/book/" in r["url"]) else "fatwa"
+            out.append(_mk(r, site=site["name"], site_key=site["key"], tier=site["tier"],
+                           rank=site["rank"], kind=kind))
+    return out
+
+
+def _read_religious(srcs: list[dict], terms: list[str], detailed: bool, expand: bool,
+                    notices: list[str], debug: list[str]) -> list[dict]:
+    limit = 16 if detailed else 12
+    parents = []
+    if expand:
+        parents = [s for s in srcs if s["tier"] == "priority"
+                   and S.religious_site(s["url"]).get("fatwa_re")][:2]
+    parent_urls = {p["url"] for p in parents}
+    to_read = srcs[:limit]
+    docs = _pool(lambda s: S.fetch_doc(s["url"], 5000, want_links=(s["url"] in parent_urls)), to_read, 6)
+    for s, d in zip(to_read, docs):
+        debug.append(f"{s['site']}: {d['status']}" + (f" | روابط: {d['method']}" if d.get("method") else ""))
+        s["title"] = s["title"] or d["title"]
+        if len(d["text"]) >= 50:
+            s["text"], s["read"] = S.best_passage(d["text"], terms, 2000), True
+        else:
+            s["in_context"] = False
+    for s in srcs[limit:]:
+        s["in_context"] = False
+    unread = [s for s in srcs if not s["read"]]
+    if unread:
+        notices.append(f"تعذّرت قراءة أو لم تُقرأ {len(unread)} صفحة؛ تظهر في «للاطلاع» بلا اقتباس منها.")
+    have = {s["url"] for s in srcs}
+    extra: list[dict] = []
+    ref_jobs = []
+    for p, d in zip(to_read, docs):
+        if p["url"] not in parent_urls:
+            continue
+        for lk in d.get("referred", [])[:S.REF_CAP]:
+            if lk["url"] not in have:
+                have.add(lk["url"])
+                ref_jobs.append((p, lk))
+        for lk in d.get("related", [])[:S.REL_CAP]:
+            if lk["url"] not in have:
+                have.add(lk["url"])
+                extra.append(_mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
+                                 site_key=p["site_key"], tier=p["tier"], rank=p["rank"], kind="fatwa",
+                                 relation="related", parent=p["url"], in_context=False))
+    rdocs = _pool(lambda j: S.fetch_doc(j[1]["url"], 4000), ref_jobs, 4)
+    for (p, lk), d in zip(ref_jobs, rdocs):
+        s = _mk({"url": lk["url"], "title": lk["label"] or d["title"]}, site=p["site"],
+                site_key=p["site_key"], tier=p["tier"], rank=p["rank"], kind="fatwa",
+                relation="referred", parent=p["url"])
+        if len(d["text"]) >= 50:
+            s["text"], s["read"] = S.best_passage(d["text"], terms, 1500), True
+            s["title"] = d["title"] or s["title"]
+        else:
+            s["in_context"] = False
+        extra.append(s)
+    allsrc = srcs + extra
+    order = {id(s): i for i, s in enumerate(allsrc)}
+    allsrc.sort(key=lambda s: (s["rank"], _REL_ORDER.get(s["relation"], 0), order[id(s)]))
+    return allsrc
+
+
+# ---------- الفرع العام والطبي والأخبار ----------
+def _general_results(q: str, keywords: list[str], ar: bool, cat: str) -> list[dict]:
+    if cat == "news":
+        sites = " OR ".join(f"site:{d}" for d in TRUSTED["news"])
+        res = scoutlet(f"({q}) ({sites})", ["news"], "day", "ar" if ar else "en")
+        if not res:
+            res = ddgs(f"{q} أخبار" if ar else f"{q} news", 10, ar, "news") or ddgs(q, 10, ar, "news")
+        return sorted(dedupe(res), key=lambda r: score(r, keywords, cat), reverse=True)
+    variants = query_variants(q, keywords)
+    if st.session_state.get("scoutlet_mode") == "offline":
+        variants = list(dict.fromkeys(variants + [f"{q} explained", f"{q} 2026"]))[:4]
+    lists = [r for r in _pool(lambda v: ddgs(v, 8, ar, cat), variants, 4) if r]
+    cats = ["general", "science"] if cat in ("medical", "science") else ["general", "news", "science"]
+    sc = scoutlet(q, cats, None, None)
+    if sc:
+        lists.append(sc)
+    doms = TRUSTED["medical" if cat == "medical" else "science"] if cat in ("medical", "science") \
+        else TRUSTED["general"]
+    tr = ddgs(f"({q}) (" + " OR ".join(f"site:{d}" for d in doms[:8]) + ")", 6, ar, cat)
+    if tr:
+        lists.append(tr)
+    if sum(len(x) for x in lists) < 2:
+        fb = ddgs(q, 10, ar, cat)
+        if fb:
+            lists.append(fb)
+    merged = rrf_merge(lists, keywords, cat) if len(lists) > 1 else (lists[0] if lists else [])
+    return dedupe(merged)
+
+
+def _read_general(results: list[dict], terms: list[str], cat: str, detailed: bool,
+                  max_sources: int, debug: list[str]) -> list[dict]:
+    top = results[:max_sources]
+    srcs = [_mk(r, site=S.domain_of(r.get("url", "")), tier="general",
+                rank=i + 1) for i, r in enumerate(top)]
+    deep = srcs[:(6 if detailed else 4)] if cat != "news" else []
+    docs = _pool(lambda s: S.fetch_doc(s["url"], 5000, ttl=(3 * 86400)), deep, 5)
+    for s, d in zip(deep, docs):
+        debug.append(f"{s['site']}: {d['status']}")
+        if len(d["text"]) >= 300:
+            s["text"], s["read"] = S.best_passage(d["text"], terms, 1500), True
+        s["title"] = s["title"] or d["title"]
+    for s in srcs:
+        if not s["text"]:
+            s["text"] = S.best_passage(s["snippet"], terms, 800) if s["snippet"] else ""
+        if not s["text"]:
+            s["in_context"] = False
+        if cat == "medical":
+            s["evidence"] = S.evidence_label(s["url"], s["title"], s["snippet"])
+            s["animal"] = s["evidence"] == "دراسة حيوانية"
+        elif S.is_animal_study(s["title"] + " " + s["snippet"]) and cat == "science":
+            s["animal"] = True
+    return srcs
+
+
+# ---------- السياق ----------
+def _block(s: dict) -> str:
+    kind = "كتاب (Book)" if s["kind"] == "book" else ("فتوى (Fatwa)" if s["kind"] == "fatwa" else "صفحة (Page)")
+    head = f"Source {s['n']}:\nTitle: {s['title']}\nURL: {s['url']}\n"
+    if s["tier"] in ("priority", "extra"):
+        head += f"Site: {s['site']} | Priority rank: {s['rank']} | Tier: {s['tier']} | Type: {kind}\n"
+        if s["relation"] == "referred":
+            head += "Note: referred to inside a higher-priority fatwa.\n"
+    else:
+        head += f"Site: {s['site']}\n"
+    head += f"Group: {s['group']}\n"
+    if s["evidence"]:
+        head += f"Evidence type: {s['evidence']}\n"
+    if s["animal"]:
+        head += "Note: This appears to be an animal study.\n"
+    return head + f"Excerpt: {s['text']}\n\n"
+
+
+def build_context(srcs: list[dict]) -> str:
+    return "".join(_block(s) for s in srcs if s["in_context"])
+
+
+def _finalize(srcs: list[dict], religious: bool, notices: list[str]) -> str:
+    """يرقّم، يحدد المجموعات، ويطبق ميزانية السياق دون حذف صامت."""
+    live = [s for s in srcs if s["in_context"]]
+    S.assign_groups(live, religious=religious)
+    total, cut = 0, 0
+    for s in live:
+        s["n"] = len([x for x in live if x["n"] is not None and x["in_context"]]) + 1
+        size = len(_block(s))
+        if total + size > CONTEXT_BUDGET and total > 0:
+            s["in_context"], s["n"] = False, None
+            cut += 1
+            continue
+        total += size
+    for s in srcs:
+        if not s["in_context"]:
+            s["n"] = None
+    if cut:
+        notices.append(f"{cut} مصدراً لم يدخل في السياق لضيق الحجم؛ تظهر في «للاطلاع».")
+    return build_context(srcs)
+
+
+# ---------- الواجهة العامة ----------
+def search(query: str, keywords: Optional[list[str]] = None, intent: str = "", ar: bool = True,
+           detailed: bool = False, query_ar: Optional[str] = None, max_sources: Optional[int] = None,
+           category: Optional[str] = None, expand: bool = True) -> dict[str, Any]:
+    """يُرجع: category, sources, context, notices, debug."""
+    keywords = list(keywords or [])
+    cat = category or detect_category(intent, query)
+    cache = st.session_state.setdefault("search_cache", {})
+    ckey = f"{query.strip().lower()}|{(query_ar or '').strip()}|{cat}|{ar}|{detailed}|{max_sources}|{expand}"
+    if ckey in cache:
+        return copy.deepcopy(cache[ckey])
+    notices: list[str] = []
+    debug: list[str] = []
+    terms = _terms(query_ar or query, keywords)
+    if cat == "religious":
+        srcs = _religious_search(query_ar or query, ar, notices)
+        if srcs:
+            srcs = _read_religious(srcs, terms, detailed, expand, notices, debug)
+    else:
+        limit = max_sources or (18 if detailed else 12)
+        results = _general_results(query, keywords, ar, cat)
+        srcs = _read_general(results, terms, cat, detailed, limit, debug) if results else []
+    if not srcs:
+        notices.append("لم تُرجع أدوات البحث أي نتائج.")
+    ctx = _finalize(srcs, cat == "religious", notices) if srcs else ""
+    out = {"category": cat, "sources": srcs, "context": ctx, "notices": notices, "debug": debug}
+    if srcs:
+        cache[ckey] = copy.deepcopy(out)
+    return out
+
+
+def search_followup(question: str, category: str, ar: bool = True,
+                    keywords: Optional[list[str]] = None, query_ar: Optional[str] = None) -> dict[str, Any]:
+    """بحث أخف للأسئلة التكميلية (4 مصادر، بلا توسيع للإحالات)."""
+    return search(question, keywords, "", ar, False, query_ar=query_ar, max_sources=4,
+                  category=category, expand=False)
+
+
+def direct_source(url: str, terms: Optional[list[str]] = None) -> dict[str, Any]:
+    """رابط قدّمه المستخدم: مصدر واحد مقروء."""
+    d = S.fetch_doc(url, 6000)
+    notices: list[str] = []
+    if len(d["text"]) < 50:
+        return {"category": "general", "sources": [], "context": "",
+                "notices": [f"تعذّرت قراءة الرابط ({d['status']})."], "debug": [d["status"]]}
+    site = S.religious_site(url)
+    s = _mk({"url": url, "title": d["title"]}, site=(site["name"] if site else S.domain_of(url)),
+            site_key=(site["key"] if site else ""), tier=(site["tier"] if site else "general"),
+            rank=(site["rank"] if site else 1), text=S.best_passage(d["text"], terms or [], 3000),
+            read=True)
+    ctx = _finalize([s], False, notices)
+    return {"category": "general", "sources": [s], "context": ctx, "notices": notices,
+            "debug": [d["status"]]}
+
+
+def quick_search(query: str, n: int = 3, ar: bool = False) -> str:
+    """سياق قصير للمرحلة الأولى (تحليل الوكيل)."""
+    res = ddgs(query, n, ar) or scoutlet(query, ["general", "news", "science"])
+    return "".join(f"Source {i}:\nTitle: {r.get('title', '')}\nURL: {r.get('url', '')}\n"
+                   f"Snippet: {str(r.get('content', ''))[:400]}\n\n"
+                   for i, r in enumerate(dedupe(res)[:n], 1))
