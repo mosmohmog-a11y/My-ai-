@@ -1,5 +1,5 @@
 """
-app.py - الواجهة (الخطوة 4). تعتمد على: llm.py و prompts.py و search.py و sources.py
+app.py - الواجهة (الدفعة الأولى). تعتمد على: llm.py و prompts.py و search.py و sources.py
 """
 import base64
 import copy
@@ -23,7 +23,9 @@ DETAIL_WORDS = ["مفصل", "تفصيلي", "بالتفصيل", "شرح مفصل
 DEFAULTS = dict(stage=1, original_query="", distilled_query="", query_ar="", clarification_question="",
                 agent_analysis={}, detail_requested=False, main_answer="", chat_history=[],
                 result={}, has_uploaded_file=False, detected_url="", search_cache={},
-                scoutlet_failures=0, scoutlet_mode="active" if Q.search_sync else "offline")
+                scoutlet_failures=0, scoutlet_mode="active" if Q.search_sync else "offline",
+                run=None, srcs=None, wide=False, agent_job=None, agent_fail=None,
+                fu_job=None, file_info=None)
 for _k, _v in DEFAULTS.items():
     st.session_state.setdefault(_k, copy.deepcopy(_v))
 
@@ -55,6 +57,7 @@ def render_answer(text, is_arabic):
 
 
 def extract_file_text(f):
+    st.session_state.file_info = {"method": "نص مباشر من الملف", "pages": ""}
     name = (f.name or "").lower()
     try:
         if name.endswith(".txt"):
@@ -62,11 +65,16 @@ def extract_file_text(f):
         if name.endswith(".pdf"):
             from pypdf import PdfReader
             pages = []
-            for p in PdfReader(io.BytesIO(f.read())).pages[:30]:
+            all_pages = PdfReader(io.BytesIO(f.read())).pages
+            for p in all_pages[:30]:
                 try:
                     pages.append(p.extract_text() or "")
                 except Exception:
                     pass
+            st.session_state.file_info = {
+                "method": "طبقة النص داخل PDF (دون نموذج رؤية)",
+                "pages": f"صفحات فيها نص: {sum(1 for x in pages if x.strip())} من {len(all_pages)}"
+                         + (" (يُقرأ أول 30 فقط)" if len(all_pages) > 30 else "")}
             return "\n".join(pages).strip()
         if name.endswith(".docx"):
             from docx import Document
@@ -74,6 +82,7 @@ def extract_file_text(f):
         if name.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")):
             if not llm.vision_available():
                 return "__VISION_FAILED__"
+            st.session_state.file_info = {"method": "نموذج الرؤية (قراءة الصورة)", "pages": "صورة واحدة"}
             ext = name.rsplit(".", 1)[-1]
             mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
             return llm.describe_image(base64.b64encode(f.read()).decode(), mime) or "__VISION_FAILED__"
@@ -94,6 +103,9 @@ def settings():
                               key=f"model_{plat}").strip()
         review_general = st.checkbox("مراجعة الإجابات العامة بنموذج آخر (تستهلك حصة إضافية)", value=False,
                                      key="review_general")
+        if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast",
+                       disabled=(plat != "cloudflare")):
+            st.warning("النموذج السريع صغير، وقد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
         if plat != "cloudflare":
             st.caption("النموذج السريع والمراجع والصور تبقى على Cloudflare.")
         for c in ("religious", "medical"):
@@ -122,7 +134,89 @@ def unsupported_numbers(body, sources):
     return sorted(n for n in found if n not in have)
 
 
+# ---------- رسائل الفشل ----------
+FAIL_TEXT = {
+    "length": "انتهى حد المخرجات قبل اكتمال الإجابة.",
+    "timeout": "انتهت مهلة انتظار النموذج.",
+    "quota": "انتهت الحصة أو معدل الطلبات.",
+    "auth": "مفتاح المنصة مرفوض.",
+    "model": "اسم النموذج غير موجود.",
+    "network": "تعذر الاتصال.",
+    "empty": "أعاد النموذج استجابة فارغة.",
+}
+
+
+def tech_details(r):
+    with st.expander("تفاصيل تقنية"):
+        st.code(f"model: {r.get('model')}\nfinish_reason: {r.get('finish_reason')}\n"
+                f"max_tokens: {r.get('max_tokens')}\nusage: {r.get('usage')}\n"
+                f"time: {r.get('elapsed')}s\nerror: {r.get('error')}", language=None)
+
+
+def fail_box(r, key):
+    """يعرض سبب الفشل وزراً مناسباً. يُرجع حد المخرجات المطلوب عند الضغط، وإلا None."""
+    kind = r.get("error_kind")
+    st.error(f"لم تصل إجابة: {FAIL_TEXT.get(kind, 'خطأ من النموذج.')} {r.get('error') or ''}")
+    tech_details(r)
+    if kind == "length":
+        if st.button("⬆️ أعد المحاولة بحد أكبر", key=key + "_big"):
+            return llm.RETRY_MAX_TOKENS
+    elif kind not in ("quota", "auth", "model"):
+        if st.button("🔁 أعد المحاولة", key=key + "_again"):
+            return r.get("max_tokens") or llm.BIG_MAX_TOKENS
+    return None
+
+
+def ask(msgs, plat, model, fast, max_tokens=None):
+    """استدعاء واحد دون إعادة تلقائية."""
+    if fast:
+        return llm.chat(msgs, "cloudflare", llm.FAST_MODEL, 0.2,
+                        max_tokens or llm.SMALL_MAX_TOKENS,
+                        240 if (max_tokens or 0) > llm.BIG_MAX_TOKENS else 90)
+    mt = max_tokens or llm.BIG_MAX_TOKENS
+    return llm.chat(msgs, plat, model, max_tokens=mt, timeout=240 if mt > llm.BIG_MAX_TOKENS else 150)
+
+
 # ---------- المراحل ----------
+def run_agent(plat, model, max_tokens):
+    ss = st.session_state
+    job = ss.agent_job
+    eff, q = job["eff"], job["q"]
+    with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
+        r = llm.chat([{"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
+                      {"role": "user", "content": P.AGENT_PROMPT.replace("__Q__", eff[:3000])}],
+                     plat, model, max_tokens=max_tokens)
+    if not r["ok"]:
+        ss.agent_fail = r
+        st.rerun()
+    ss.agent_fail = None
+    try:
+        m = re.search(r"\{.*\}", r["text"], re.DOTALL)
+        data = json.loads(m.group(0)) if m else None
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        ss.agent_fail = dict(r, error="لم يتمكن الوكيل من صياغة الاستجابة.",
+                             error_kind="length" if r["truncated"] else "other")
+        st.rerun()
+    for k in ("keywords_en", "keywords_ar"):
+        v = data.get(k)
+        data[k] = [str(x) for x in v] if isinstance(v, list) else []
+    ss.agent_analysis = data
+    if Q.detect_category(data.get("intent", ""), q) == "religious":
+        ss.distilled_query = q or " ".join(data["keywords_ar"]) or "file analysis"
+        ss.query_ar = ss.distilled_query
+    else:
+        ss.distilled_query = data.get("search_query") or q or "file analysis"
+        ss.query_ar = ""
+    clar = data.get("clarification_question")
+    if data.get("requires_clarification") and clar and str(clar).strip().lower() not in ("", "null"):
+        ss.clarification_question, ss.stage = clar, 2
+    else:
+        ss.stage = 3
+    st.rerun()
+
+
 def stage1(plat, model):
     ss = st.session_state
     st.write("### 1️⃣ اكتب استفسارك")
@@ -138,10 +232,15 @@ def stage1(plat, model):
         st.error(warn)
         allow_train = st.checkbox("أفهم ذلك وأسمح بإرسال هذا السؤال إلى هذه المنصة", key="allow_train")
     if not st.button("🚀 تحليل السؤال"):
+        if ss.agent_fail and ss.agent_job:
+            mt = fail_box(ss.agent_fail, "agent")
+            if mt:
+                run_agent(plat, model, mt)
         return
     if not allow_train:
         st.warning("لم يُرسل السؤال. غيّر المنصة أو أكّد الإذن.")
         return
+    ss.agent_fail, ss.file_info = None, None
     ss.has_uploaded_file = False
     file_text = ""
     if up is not None:
@@ -154,6 +253,7 @@ def stage1(plat, model):
             st.error("⚠️ لم يُستخرج أي نص من الملف (قد يكون PDF مصوراً أو صورة بلا نص).")
             return
         file_text, ss.has_uploaded_file = raw, True
+        ss.file_info = dict(ss.file_info or {}, text=raw, sent=min(len(raw), 4000))
         st.success(f"✅ تم استخراج {len(file_text)} حرفاً من الملف/الصورة.")
     if not q and not file_text:
         st.warning("الرجاء كتابة سؤال أو إرفاق ملف.")
@@ -168,35 +268,8 @@ def stage1(plat, model):
         eff = q
     ss.original_query = eff
     ss.detail_requested = bool(detail_cb or any(k in eff.lower() for k in DETAIL_WORDS))
-    with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
-        r = llm.chat([{"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
-                      {"role": "user", "content": P.AGENT_PROMPT.replace("__Q__", eff[:3000])}],
-                     plat, model, max_tokens=1500)
-    if not r["ok"]:
-        st.error(f"لم يتم الحصول على استجابة من النموذج: {r['error']}")
-        return
-    try:
-        m = re.search(r"\{.*\}", r["text"], re.DOTALL)
-        data = json.loads(m.group(0)) if m else None
-    except Exception:
-        data = None
-    if not isinstance(data, dict):
-        st.error("لم يتمكن الوكيل من صياغة الاستجابة بشكل صحيح.")
-        return
-    data["keywords_en"] = [str(k) for k in (data.get("keywords_en") or [])]
-    ss.agent_analysis = data
-    if Q.detect_category(data.get("intent", ""), q) == "religious":
-        ss.distilled_query = q or "file analysis"
-        ss.query_ar = ss.distilled_query
-    else:
-        ss.distilled_query = data.get("search_query") or q or "file analysis"
-        ss.query_ar = ""
-    clar = data.get("clarification_question")
-    if data.get("requires_clarification") and clar and str(clar).strip().lower() not in ("", "null"):
-        ss.clarification_question, ss.stage = clar, 2
-    else:
-        ss.stage = 3
-    st.rerun()
+    ss.agent_job = {"eff": eff, "q": q}
+    run_agent(plat, model, llm.BIG_MAX_TOKENS)
 
 
 def stage2():
@@ -210,125 +283,235 @@ def stage2():
         ss.detail_requested = True
     ss.original_query += f" | توضيح: {ans}"
     ss.distilled_query += f" | توضيح: {ans}"
-    if ss.query_ar:
-        ss.query_ar += f" {ans}"
     ss.stage = 3
     st.rerun()
 
 
 # ---------- التقرير ----------
-def build_result(answer_res, srcs_res, cat, ar, review_general, question, used_fast=False):
-    """يعالج إجابة النموذج: يفصل الاقتباسات ويفحصها، ويشغّل المراجع."""
-    text = answer_res["text"]
-    body, quotes = S.split_quotes(text)
-    sources = srcs_res["sources"]
-    res = dict(answer=body, category=cat, sources=sources, notices=srcs_res["notices"],
-               debug=srcs_res["debug"], context=srcs_res["context"],
-               platform=answer_res["platform"], model=answer_res["model"],
-               truncated=answer_res["truncated"], finish=answer_res["finish_reason"],
-               usage=answer_res["usage"], used_fast=used_fast, quote_checks=[],
-               quotes_missing=False, bad_numbers=[], review=None,
+_POINT = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*)$")
+
+
+def split_points(body):
+    """يُرجع [(نقطة؟، النص)]."""
+    out = []
+    for line in (body or "").splitlines():
+        m = _POINT.match(line)
+        if m:
+            out.append((True, m.group(1).strip()))
+        elif line.strip():
+            out.append((False, line.strip()))
+    return out
+
+
+def numbered_body(body):
+    """نفس أرقام النقاط الظاهرة للمستخدم، ليشير إليها المراجع."""
+    i, out = 0, []
+    for is_point, text in split_points(body):
+        if is_point:
+            i += 1
+            text = f"نقطة {i}: {text}"
+        out.append(text)
+    return "\n".join(out)
+
+
+def run_review(res, question, max_tokens=None):
+    with st.spinner("🔎 مراجعة الإجابة بنموذج آخر..."):
+        body = numbered_body(res["answer"]) if res["category"] in ("religious", "medical") else res["answer"]
+        res["review"] = llm.reviewer_warnings(question, body, res["context"], max_tokens)
+
+
+def build_result(r, srcs, cat, review_general, question, used_fast):
+    """يفصل الاقتباسات ويفحصها، ويشغّل المراجع."""
+    body, quotes = S.split_quotes(r["text"])
+    sources = srcs["sources"]
+    res = dict(answer=body, category=cat, sources=sources, notices=srcs["notices"],
+               debug=srcs["debug"], context=srcs["context"], failures=srcs.get("failures", []),
+               call=r, platform=r["platform"], model=r["model"], truncated=r["truncated"],
+               finish=r["finish_reason"], usage=r["usage"], used_fast=used_fast, quote_checks=[],
+               quotes_missing=False, bad_numbers=[], unverified=[], review=None,
                cited=S.cited_numbers(body))
     if cat in ("religious", "medical"):
         if quotes:
             res["quote_checks"] = S.verify_quotes(quotes, sources)
+            res["unverified"] = S.unverified_points(body, res["quote_checks"])
         else:
             res["quotes_missing"] = True
     if cat == "medical":
         res["bad_numbers"] = unsupported_numbers(body, sources)
     if cat in ("religious", "medical") or review_general:
-        with st.spinner("🔎 مراجعة الإجابة بنموذج آخر..."):
-            res["review"] = llm.reviewer_warnings(question, body, srcs_res["context"])
+        run_review(res, question)
     return res
+
+
+def get_sources(data, cat, ar):
+    ss = st.session_state
+    with st.spinner("🌐 جاري البحث في المصادر..."):
+        if ss.detected_url:
+            srcs = Q.direct_source(ss.detected_url, data.get("keywords_en", []))
+            if srcs["sources"]:
+                return srcs
+            st.warning("⚠️ تعذر قراءة الرابط المباشر. سيتم البحث في الويب بدلاً منه.")
+            ss.detected_url = ""
+        keys = data.get("keywords_ar") if cat == "religious" else data.get("keywords_en")
+        return Q.search(ss.distilled_query, keys or [], data.get("intent", ""), ar, ss.detail_requested,
+                        query_ar=(ss.query_ar or None), category=cat, wide=ss.wide)
 
 
 def generate(data, cat, ar, plat, model, review_general):
     ss = st.session_state
-    if cat == "medical":
-        note = P.emergency_note(ss.original_query, cat, ar)
-        if note:
-            st.error(note)
-    with st.spinner("🌐 جاري البحث في المصادر..."):
-        if ss.detected_url:
-            srcs = Q.direct_source(ss.detected_url, data.get("keywords_en", []))
-            if not srcs["sources"]:
-                st.warning("⚠️ تعذر قراءة الرابط المباشر. سيتم البحث في الويب بدلاً منه.")
-                ss.detected_url = ""
-        if not ss.detected_url:
-            srcs = Q.search(ss.distilled_query, data.get("keywords_en", []), data.get("intent", ""),
-                            ar, ss.detail_requested, query_ar=(ss.query_ar or None), category=cat)
-    for n in srcs["notices"]:
-        st.warning("⚠️ " + n)
+    run, ss.run = ss.run or {}, None
+    if ss.srcs is None:
+        ss.srcs = get_sources(data, cat, ar)
+    srcs = ss.srcs
     if not P.needs_model(cat, srcs["context"]):
-        st.warning(P.none_found(cat, ar))
         ss.result = dict(answer="", category=cat, sources=srcs["sources"], notices=srcs["notices"],
-                         debug=srcs["debug"], context="", empty=True)
+                         debug=srcs["debug"], context="", failures=srcs.get("failures", []), empty=True)
         return
-    if not srcs["sources"]:
-        st.info(P.none_found(cat, ar))
     msgs = P.build_report(cat, ar, ss.original_query, srcs["context"], ss.detail_requested)
-    ans, used_fast = None, False
-    with st.spinner("📝 جاري صياغة التقرير..."):
-        if llm.should_use_fast(ss.original_query, cat, ss.detail_requested, ss.has_uploaded_file, plat):
-            st.info("⚡ سؤال بسيط — استخدام النموذج السريع لتوفير الحصة.")
-            fr = llm.call_fast(msgs)
-            if fr["ok"] and not llm.is_weak(fr["text"], fr["truncated"]):
-                ans, used_fast = fr, True
-            else:
-                st.info("↗️ الإجابة غير كافية — تصعيد إلى النموذج الكبير.")
-        if ans is None:
-            ans = llm.chat(msgs, plat, model)
-    if not ans["ok"]:
-        st.error(f"لم يتم الحصول على إجابة نهائية من النموذج: {ans['error']}")
+    strict = cat in ("religious", "medical")
+    forced = bool(ss.get("force_fast"))
+    can_fast = plat == "cloudflare" and llm.fast_available()
+    fast = run.get("fast")
+    if fast is None:  # الديني والطبي: السريع يستخلص، وGemma يراجع
+        fast = can_fast and (strict or llm.should_use_fast(
+            ss.original_query, cat, ss.detail_requested, ss.has_uploaded_file, plat, forced))
+    with st.spinner("📝 جاري صياغة الإجابة..."):
+        r = ask(msgs, plat, model, fast, run.get("max_tokens"))
+        # التصعيد التلقائي للأسئلة العامة البسيطة فقط، ودون فرض
+        if (fast and not strict and not forced and not run
+                and (not r["ok"] or llm.is_weak(r["text"], r["truncated"]))):
+            st.info("↗️ الإجابة غير كافية — تصعيد إلى النموذج الكبير.")
+            fast, r = False, ask(msgs, plat, model, False)
+    if not r["ok"]:
+        ss.result = dict(failed=True, call=r, used_fast=fast, category=cat, sources=srcs["sources"],
+                         notices=srcs["notices"], debug=srcs["debug"], context=srcs["context"],
+                         failures=srcs.get("failures", []), answer="")
         return
-    ss.result = build_result(ans, srcs, cat, ar, review_general, ss.original_query, used_fast)
+    ss.result = build_result(r, srcs, cat, review_general, ss.original_query, fast)
     ss.main_answer = ss.result["answer"]
 
 
-def show_review(review, ar):
+def rerun_with(fast, max_tokens=None):
+    ss = st.session_state
+    ss.run, ss.result = {"fast": fast, "max_tokens": max_tokens}, {}
+    st.rerun()
+
+
+def show_review(res):
+    review = res.get("review")
     if not review:
         return
-    st_ = review["status"]
-    if st_ == "ok":
+    status = review["status"]
+    if status == "ok":
         st.caption("🔎 راجع نموذج آخر الإجابة ولم يجد ملاحظات (مراجعة تقريبية وليست ضماناً).")
-    elif st_ == "notes":
-        st.warning("🔎 ملاحظات المراجع (تحذير فقط، لم تُعدَّل الإجابة):\n\n" + "\n".join(f"- {n}" for n in review["notes"]))
-    elif st_ == "failed":
-        st.warning(f"🔎 تعذّرت المراجعة ({review.get('error')}). الإجابة لم تُراجع.")
-    else:
-        st.caption("🔎 المراجع غير متاح (لا مفاتيح Cloudflare).")
-    if review.get("partial") and st_ in ("ok", "notes"):
+    elif status == "failed":
+        st.warning(f"🔎 **لم تُراجع هذه الإجابة** ({review.get('error')}).")
+    elif status == "unavailable":
+        st.caption("🔎 لم تُراجع الإجابة: المراجع غير متاح.")
+    if review.get("partial") and status in ("ok", "notes"):
         st.caption("روجع الجزء الأول فقط من الإجابة والمصادر لطولها.")
+    if status == "failed" and st.button("🔎 أعد المراجعة وحدها", key="rereview"):
+        run_review(res, st.session_state.original_query, llm.RETRY_MAX_TOKENS)
+        st.rerun()
+
+
+def render_points(res, ar):
+    """كل نقطة، وتحتها تنبيه المراجع ثم النص الأصلي مطوياً."""
+    review = res.get("review") or {}
+    by_point, general = {}, []
+    for note in review.get("notes", []):
+        m = re.match(r"\W*(?:ال)?(?:نقطة|point)?\s*([0-9٠-٩]+)", note, re.I)
+        if m:
+            by_point.setdefault(int(_digits(m.group(1))), []).append(note)
+        else:
+            general.append(note)
+    sources = {s["n"]: s for s in res["sources"] if s.get("n")}
+    i = 0
+    for is_point, text in split_points(res["answer"]):
+        if not is_point:
+            render_answer(text, ar)
+            continue
+        i += 1
+        render_answer(f"**{i})** {text}", ar)
+        for note in by_point.pop(i, []):
+            st.warning("🔎 " + note)
+        nums = [n for n in S.cited_numbers(text) if n in sources]
+        if not nums:
+            continue
+        with st.expander(f"📄 النص الأصلي للنقطة {i}"):
+            for n in nums:
+                src = sources[n]
+                render_answer(f"**[{n}]** [{src.get('title') or src['url']}]({src['url']})", ar)
+                found = [c for c in res["quote_checks"] if c["n"] == n]
+                for c in found:
+                    mark = "✓" if c["ok"] else "⚠️ غير موجود حرفياً:"
+                    render_answer(f"{mark} «{c['quote']}»", ar)
+                if not any(c["ok"] for c in found):
+                    render_answer((src.get("text") or src.get("snippet") or "")[:600], ar)
+    rest = general + [n for notes in by_point.values() for n in notes]
+    if rest:
+        st.warning("🔎 ملاحظات المراجع (تحذير فقط، لم تُعدَّل الإجابة):\n\n" + "\n".join(f"- {n}" for n in rest))
 
 
 def show_result(res, ar):
     cat = res.get("category")
-    if res.get("empty"):
-        pass
+    for n in res.get("notices") or []:
+        st.caption("ℹ️ " + n)
+    if res.get("failures"):
+        with st.expander(f"📄 صفحات لم تُقرأ ({len(res['failures'])})"):
+            for f in res["failures"]:
+                render_answer(f"- [{f['title'] or f['url']}]({f['url']}) — {f['reason']}", ar)
+    if res.get("failed"):
+        mt = fail_box(res["call"], "report")
+        if mt:
+            rerun_with(res["used_fast"], mt)
+        if res["used_fast"] and st.button("🧠 أجب بالنموذج الكبير", key="big_after_fail"):
+            rerun_with(False)
+    elif res.get("empty"):
+        st.warning(P.none_found(cat, ar))
     else:
+        if not res.get("sources"):
+            st.info(P.none_found(cat, ar))
         st.success("✅ **النتيجة:**")
         who = f"{res['platform']} / {res['model']}" + (" (النموذج السريع)" if res.get("used_fast") else "")
-        st.caption(f"أجاب: {who}")
+        st.caption(f"أجاب: {who} · {res['call'].get('elapsed')} ث")
         if res.get("truncated") is True:
-            st.warning("⚠️ الإجابة قُطعت بسبب حد المخرجات؛ قد تكون ناقصة.")
+            st.error("⚠️ **إجابة غير مكتملة**: قُطعت عند حد المخرجات، وقد ينقصها شرط أو تحذير.")
+            tech_details(res["call"])
+            if st.button("⬆️ أعد المحاولة بحد أكبر", key="report_more"):
+                rerun_with(res["used_fast"], llm.RETRY_MAX_TOKENS)
         elif res.get("truncated") is None:
             st.caption("تعذّر التأكد من اكتمال الإجابة (المنصة لم تُرجع سبب الانتهاء).")
         if res.get("bad_numbers"):
             st.warning("🔢 أرقام في الإجابة لم تُوجد في نصوص المصادر المقروءة: "
                        + "، ".join(res["bad_numbers"]) + ". تحقق منها قبل الاعتماد عليها.")
-        render_answer(res["answer"], ar)
+        if cat in ("religious", "medical"):
+            render_points(res, ar)
+        else:
+            render_answer(res["answer"], ar)
+            notes = (res.get("review") or {}).get("notes")
+            if notes:
+                st.warning("🔎 ملاحظات المراجع:\n\n" + "\n".join(f"- {n}" for n in notes))
         qc = res.get("quote_checks") or []
         if qc:
             ok = sum(1 for q in qc if q["ok"])
             (st.caption if ok == len(qc) else st.warning)(
-                f"📌 الاقتباسات: {ok} من {len(qc)} موجودة حرفياً في نص المصدر."
-                + ("" if ok == len(qc) else " الباقي ⚠️ في «تفاصيل المصادر»."))
+                f"📌 الاقتباسات: {ok} من {len(qc)} موجودة حرفياً في نص المصدر.")
         elif res.get("quotes_missing"):
             st.warning("📌 لم يُدرج النموذج قسم الاقتباسات، فلا يمكن التحقق الآلي من الإسناد.")
-        show_review(res.get("review"), ar)
+        if res.get("unverified"):
+            st.warning(f"📌 {len(res['unverified'])} نقطة ليس لها نص أصلي مطابق. راجع مصدرها.")
+        show_review(res)
+        if res.get("used_fast") and st.button("🧠 أجب بالنموذج الكبير", key="big_answer"):
+            rerun_with(False)
         note = P.disclaimer(cat, ar)
         if note:
             st.caption(note)
+    if cat == "religious" and not st.session_state.wide and not st.session_state.detected_url:
+        if st.button("🔎 وسّع البحث (كل المواقع)", key="widen"):
+            st.session_state.wide, st.session_state.srcs = True, None
+            st.session_state.run, st.session_state.result = None, {}
+            st.rerun()
     srcs = res.get("sources") or []
     if srcs:
         st.markdown("#### 📚 " + ("المصادر" if ar else "Sources"))
@@ -339,15 +522,40 @@ def show_result(res, ar):
                 if s.get("in_context"):
                     render_answer(S.details_markdown(s, res.get("quote_checks"), ar), ar)
                     st.divider()
-    if not res.get("empty"):
+    if res.get("answer"):
         with st.expander("📋 نسخ النص"):
             st.code(res["answer"], language=None)
-        full = res["answer"] + "\n\n---\n" + S.sources_markdown(srcs, set(res.get("cited") or []), ar)
+        label = "⚠️ إجابة غير مكتملة\n\n" if res.get("truncated") is True else ""
+        full = label + res["answer"] + "\n\n---\n" + S.sources_markdown(srcs, set(res.get("cited") or []), ar)
         st.download_button("⬇️ تنزيل الإجابة والمصادر (Markdown)", data=full, file_name="ai_answer.md",
                            mime="text/markdown", key="dl_main_answer")
 
 
 # ---------- المحادثة التكميلية ----------
+def answer_followup(ar, cat, plat, model, max_tokens=None):
+    ss = st.session_state
+    job = ss.fu_job
+    with st.spinner("🤔 جاري التفكير في الإجابة..."):
+        r = ask(job["msgs"], plat, model, job["fast"], max_tokens)
+    if not r["ok"]:
+        job["fail"] = r
+        st.rerun()
+    body, quotes = S.split_quotes(r["text"])
+    srcs = job["sources"]
+    if r["truncated"] is True:
+        body = "⚠️ **إجابة غير مكتملة** (قُطعت عند حد المخرجات)\n\n" + body
+    if cat in ("religious", "medical") and srcs:
+        checks = S.verify_quotes(quotes, srcs)
+        ok = sum(1 for c in checks if c["ok"])
+        body += f"\n\n📌 اقتباسات مطابقة حرفياً: {ok} من {len(checks)} (لم يراجعها نموذج آخر)."
+    if srcs:
+        body += "\n\n**" + ("المصادر:" if ar else "Sources:") + "**\n" + S.sources_markdown(
+            srcs, set(S.cited_numbers(body)), ar)
+    ss.chat_history.append({"role": "assistant", "content": body})
+    ss.fu_job = None
+    st.rerun()
+
+
 def followup(ar, cat, plat, model):
     ss = st.session_state
     ui = P.UI["ar" if ar else "en"]
@@ -356,6 +564,10 @@ def followup(ar, cat, plat, model):
     for m in ss.chat_history:
         with st.chat_message(m["role"]):
             render_answer(m["content"], ar)
+    if ss.fu_job and ss.fu_job.get("fail"):
+        mt = fail_box(ss.fu_job["fail"], "followup")
+        if mt:
+            answer_followup(ar, cat, plat, model, mt)
     q = st.chat_input(ui["placeholder"])
     if not q:
         return
@@ -367,27 +579,17 @@ def followup(ar, cat, plat, model):
     sr = {"sources": [], "context": "", "notices": [], "debug": []}
     if wants:
         with st.spinner("🌐 جاري البحث عن السؤال التكميلي..."):
-            sr = Q.search_followup(q, cat, ar, ss.agent_analysis.get("keywords_en", []),
+            key = "keywords_ar" if cat == "religious" else "keywords_en"
+            sr = Q.search_followup(q, cat, ar, ss.agent_analysis.get(key, []),
                                    query_ar=(q if cat == "religious" else None))
     if cat == "religious" and not P.needs_model(cat, sr["context"]):
         st.warning(P.none_found(cat, ar))
         return
     recent = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in ss.chat_history[:-1][-4:])
-    msgs = P.build_followup(cat, ar, q, sr["context"], ss.main_answer, recent)
-    with st.spinner("🤔 جاري التفكير في الإجابة..."):
-        r = llm.chat(msgs, plat, model)
-    if not r["ok"]:
-        st.error(f"حدث خطأ أثناء الرد على السؤال التكميلي: {r['error']}")
-        return
-    body, _ = S.split_quotes(r["text"])
-    if r["truncated"] is True:
-        body += "\n\n⚠️ (الإجابة قُطعت بسبب حد المخرجات)"
-    if sr["sources"]:
-        body += "\n\n**" + ("المصادر:" if ar else "Sources:") + "**\n" + S.sources_markdown(
-            sr["sources"], set(S.cited_numbers(body)), ar)
-    ss.chat_history.append({"role": "assistant", "content": body})
-    with st.chat_message("assistant"):
-        render_answer(body, ar)
+    fast = plat == "cloudflare" and llm.fast_available() and (strict or bool(ss.get("force_fast")))
+    ss.fu_job = {"msgs": P.build_followup(cat, ar, q, sr["context"], ss.main_answer, recent),
+                 "sources": sr["sources"], "fast": fast}
+    answer_followup(ar, cat, plat, model)
 
 
 def stage3(plat, model, review_general):
@@ -398,12 +600,24 @@ def stage3(plat, model, review_general):
     with st.expander("🔍 تحليل الوكيل (اضغط للتفاصيل)"):
         st.write(f"**المجال:** {data.get('intent')}")
         st.write(f"**الفئة المكتشفة:** {cat}")
-        st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(data.get('keywords_en', []))}")
+        key = "keywords_ar" if cat == "religious" else "keywords_en"
+        st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(data.get(key, []))}")
         st.write(f"**السؤال المقطر:** `{ss.distilled_query}`")
         st.write(f"**مستوى التفصيل المطلوب:** {'مفصل وموسع' if ss.detail_requested else 'عادي (مركز)'}")
         if ss.detected_url:
             st.write(f"**رابط مباشر مكتشف:** {ss.detected_url}")
     ar = bool(re.search(r"[\u0600-\u06FF]", ss.original_query))
+    info = ss.file_info
+    if info and info.get("text"):
+        with st.expander("📎 النص المستخرج من الملف"):
+            st.caption(f"الطريقة: {info['method']}. {info['pages']}")
+            st.text(info["text"])
+        if info["sent"] < len(info["text"]):
+            st.warning(f"أُرسل للنموذج أول {info['sent']} حرف فقط من {len(info['text'])}.")
+    if cat == "medical":
+        note = P.emergency_note(ss.original_query, cat, ar)
+        if note:
+            st.error(note)
     if not ss.result:
         generate(data, cat, ar, plat, model, review_general)
     if ss.result:

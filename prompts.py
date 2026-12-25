@@ -1,7 +1,7 @@
 """
 prompts.py - تعليمات النماذج (الخطوة 2): نصوص فقط، بلا اتصال بشبكة.
 ثلاثة فروع: ديني (صارم)، طبي (أرقام من المصادر فقط)، عام (وسم 🧠 لغير المسند).
-ملف جديد: لا يستدعيه app.py الحالي.
+الدفعة الأولى: الديني والطبي نقاط (الحالة، الحكم، المصدر) ثم النص الأصلي الحرفي.
 """
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ AGENT_PROMPT = """أنت "الوكيل المركزي". المستخدم سأل:
     "clarification_question": "السؤال هنا أو null",
     "intent": "المجال",
     "search_query": "البحث الدقيق بالإنجليزية",
-    "keywords_en": ["k1", "k2"]
+    "keywords_en": ["k1", "k2"],
+    "keywords_ar": ["كلمة من نص السؤال", "كلمة أخرى"]
 }"""
 
 UI = {
@@ -85,65 +86,61 @@ def has_red_flags(text: str) -> bool:
 # ---------- الفرع الديني ----------
 _REL_RULES_AR = (
     "قواعد صارمة:\n"
-    "1. لا تستخدم أي معلومة من معرفتك الذاتية إطلاقاً. كل ما تكتبه وارد في المصادر المرفقة.\n"
-    "2. المصادر مرقمة. رتّبها بحسب الأولوية: إسلام ويب، ثم دار الإفتاء المصرية، ثم الأزهر، ثم المصادر الإضافية.\n"
-    "3. بعد كل جملة اكتب رقم مصدرها [n]، وإن تعددت فبترتيب الأولوية.\n"
-    "4. فتاوى الموقع الواحد جماعة واحدة وليست تأكيداً مستقلاً. لا تكتب «اتفقت المصادر» إلا إذا اتفقت مواقع مختلفة، "
-    "وإلا فاكتب «ذكر موقع كذا».\n"
-    "5. إن اتفقت المصادر فاذكر الحكم مرة واحدة. وإن اختلفت أو تعددت الأقوال فاعرض كل قول ومصدره دون ترجيح "
-    "من عندك، وابدأ بالأعلى أولوية.\n"
-    "6. المصادر الموسومة «كتاب» نصوص من كتب، وليست فتاوى الموقع. اذكر ذلك.\n"
-    "7. ما لم تتناوله المصادر اكتب فيه: «لم يرد في المصادر المرفقة» ولا تكمله.\n"
-    "8. لا تضف أدلة أو أقوالاً أو أسماء علماء لم ترد في المصادر.\n"
-    "9. في آخر الإجابة اكتب قسماً بعنوان «{quotes}» وتحته لكل رقم مصدر استشهدت به سطر واحد: "
-    "[n] «اقتباس حرفي قصير من نص المصدر (حتى 25 كلمة)». لا تغيّر في نص الاقتباس حرفاً."
+    "1. لا تستخدم أي معلومة من معرفتك الذاتية. كل ما تكتبه وارد في المصادر المرفقة.\n"
+    "2. اقرأ من كل مصدر سؤاله وجوابه معاً، واستخرج الحكم الجوهري المتعلق بسؤال المستخدم فقط. "
+    "تجاهل المصدر الذي لا يتعلق به.\n"
+    "3. الإجابة نقاط، وليست تقريراً. اجمع النقاط تحت عنوان لكل حالة (### اسم الحالة). "
+    "كل نقطة حكم واحد قصير يحتفظ بكل شرط واستثناء، ثم رقم مصدره [n].\n"
+    "4. لا تعمم حالة سائل بعينه (صلاة معينة أو ظرف خاص): اذكرها مقيدة بحالتها.\n"
+    "5. لا تدمج أقوالاً مختلفة. اعرض كل قول ومصدره دون ترجيح، مرتباً: إسلام ويب، ثم دار الإفتاء، "
+    "ثم الأزهر، ثم الإضافية. فتاوى الموقع الواحد ليست تأكيداً مستقلاً.\n"
+    "6. المصدر الموسوم «كتاب» ليس فتوى للموقع. اذكر ذلك.\n"
+    "7. ما لم تتناوله المصادر اكتب فيه: «لم يرد في المصادر المرفقة».\n"
+    "8. لا تضف أدلة أو أسماء علماء لم ترد. ولا تكتب مقدمة ولا خاتمة.\n"
+    "9. في الآخر قسم بعنوان «{quotes}» وتحته لكل نقطة سطر: "
+    "[n] «النص الأصلي حرفياً من المصدر (حتى 25 كلمة)». لا تغير فيه حرفاً."
 )
 _REL_RULES_EN = (
     "Strict rules:\n"
-    "1. Never use your own knowledge. Everything you write appears in the sources below.\n"
-    "2. Sources are numbered. Priority: IslamWeb, then Dar al-Ifta (Egypt), then Al-Azhar, then additional sources.\n"
-    "3. After each sentence write its source number [n]; if several, in priority order.\n"
-    "4. Several fatwas from one site are one group, not independent confirmation. Write \"sources agree\" only if "
-    "different sites agree; otherwise write \"site X states\".\n"
-    "5. If sources agree, state the ruling once. If they differ, present each opinion with its source, with no "
-    "preference of your own, highest priority first.\n"
-    "6. Sources marked \"Book\" are book texts, not site fatwas. Say so.\n"
-    "7. For anything the sources do not cover write: \"Not stated in the provided sources\" and do not fill it in.\n"
-    "8. Do not add evidence, opinions or scholar names that are not in the sources.\n"
-    "9. At the end write a section titled \"{quotes}\" with one line per cited source number: "
-    "[n] \"short verbatim quote from the source text (up to 25 words)\". Do not change a letter of the quote."
+    "1. Never use your own knowledge. Everything you write appears in the sources.\n"
+    "2. Read each source's question and answer together and extract only the core ruling that addresses "
+    "the user's question. Skip unrelated sources.\n"
+    "3. Answer in points, not a report. Group them under one heading per case (### case). Each point is one "
+    "short ruling keeping every condition and exception, followed by its source number [n].\n"
+    "4. Never generalize one asker's particular case; state it with its circumstances.\n"
+    "5. Never merge differing opinions. Give each with its source and no preference, ordered: IslamWeb, "
+    "Dar al-Ifta, Al-Azhar, additional. Fatwas from one site are not independent confirmation.\n"
+    "6. A source marked \"Book\" is not a site fatwa; say so.\n"
+    "7. For anything not covered write: \"Not stated in the provided sources\".\n"
+    "8. Add no evidence or scholar names that are not in the sources. No introduction or conclusion.\n"
+    "9. End with a section titled \"{quotes}\" with one line per point: "
+    "[n] \"exact original text from the source (up to 25 words)\". Do not change a letter."
 )
 
 # ---------- الفرع الطبي ----------
 _MED_RULES_AR = (
     "قواعد صارمة (أسئلة طبية):\n"
-    "1. الأرقام (جرعات، مدد، نسب، حدود مرجعية، أعمار) لا تُكتب إلا إذا وردت في مصدر مرفق، مع رقمه [n]. "
-    "وإن لم ترد فاكتب: «لم أجد الرقم في المصادر». لا تكتب رقماً من ذاكرتك أبداً.\n"
-    "2. شكل الإجابة: جملة قصيرة لكل معلومة ثم رقم مصدرها [n]. وأول رقم هو المصدر الأوفى شرحاً.\n"
-    "3. الجملة التي لا يسندها أي مصدر مرفق (بلا رقم) ابدأها بالرمز 🧠. ولا يجوز ذلك للأرقام.\n"
-    "4. لا تُقوِّ ادعاء المصدر: لا تكتب «يشفي» أو «يمنع» أو «يثبت» إلا إن قالها المصدر نفسه.\n"
-    "5. إن ذُكر في المصدر نوع الدليل (إرشاد سريري، مراجعة منهجية، تجربة، دراسة حيوان...) فاذكره بجانب الجملة، "
-    "ولا تخترع نوعاً غير مذكور.\n"
-    "6. فرّق بين ما أثبتته الدراسات على البشر وما ظهر في الحيوان أو المختبر.\n"
-    "7. الأدوية الموصوفة وجرعات الأطفال: لا رقم بلا نص النشرة الرسمية في المصادر، وإلا أحِل إلى نشرة الدواء أو الصيدلي.\n"
-    "8. في آخر الإجابة قسم بعنوان «{quotes}» وتحته لكل رقم مصدر استشهدت به سطر: "
-    "[n] «اقتباس حرفي قصير (حتى 25 كلمة)». لا تغيّر في نصه حرفاً."
+    "1. الأرقام (جرعات، مدد، نسب، أعمار) تنقل حرفياً من مصدر مرفق مع رقمه [n] ومع كل شرط يخصها. "
+    "وإن لم ترد فاكتب: «لم أجد الرقم في المصادر».\n"
+    "2. الإجابة نقاط مجمعة تحت عنوان لكل حالة (### اسم الحالة). كل نقطة معلومة واحدة قصيرة ثم [n].\n"
+    "3. لا تعمم ما يخص فئة (أطفال، حوامل، مرضى بعينهم) على غيرها.\n"
+    "4. الجملة التي لا يسندها مصدر ابدأها بالرمز 🧠، ولا يجوز ذلك للأرقام.\n"
+    "5. لا تقو ادعاء المصدر. واذكر نوع الدليل إن ذكر، وميز دراسات البشر عن الحيوان والمختبر.\n"
+    "6. الأدوية الموصوفة وجرعات الأطفال: لا رقم بلا نص النشرة الرسمية في المصادر.\n"
+    "7. في الآخر قسم بعنوان «{quotes}» وتحته لكل نقطة مسندة سطر: "
+    "[n] «النص الأصلي حرفياً (حتى 25 كلمة)». لا تغير فيه حرفاً."
 )
 _MED_RULES_EN = (
     "Strict rules (medical questions):\n"
-    "1. Numbers (doses, durations, percentages, reference ranges, ages) may be written only if they appear in a "
-    "provided source, with its number [n]. Otherwise write: \"Number not found in the sources\". Never write a "
-    "number from memory.\n"
-    "2. Format: one short sentence per fact, followed by its source numbers [n]. The first number is the source that explains it most fully.\n"
-    "3. A sentence supported by no provided source (no number) must start with 🧠. This is not allowed for numbers.\n"
-    "4. Do not strengthen a source's claim: do not write \"cures\", \"prevents\" or \"proves\" unless the source does.\n"
-    "5. If a source states the evidence type (guideline, systematic review, trial, animal study...) mention it "
-    "next to the sentence; never invent one.\n"
-    "6. Separate what human studies showed from animal or lab findings.\n"
-    "7. Prescription drugs and children's doses: no number without the official leaflet text in the sources; "
-    "otherwise refer to the leaflet or a pharmacist.\n"
-    "8. At the end add a section titled \"{quotes}\" with one line per cited source number: "
-    "[n] \"short verbatim quote (up to 25 words)\". Do not change a letter of it."
+    "1. Numbers (doses, durations, percentages, ages) are copied exactly from a provided source with [n] and every "
+    "condition attached. Otherwise write: \"Number not found in the sources\".\n"
+    "2. Answer in points grouped under one heading per case (### case). One short fact per point, then [n].\n"
+    "3. Never extend what applies to one group (children, pregnancy, specific patients) to others.\n"
+    "4. Start any unsupported sentence with 🧠; never allowed for numbers.\n"
+    "5. Do not strengthen claims. Mention the evidence type if stated; separate human from animal or lab findings.\n"
+    "6. Prescription drugs and children's doses: no number without the official leaflet text in the sources.\n"
+    "7. End with a section titled \"{quotes}\" with one line per supported point: "
+    "[n] \"exact original text (up to 25 words)\". Do not change a letter."
 )
 
 # ---------- الفرع العام ----------
@@ -194,10 +191,10 @@ _RULES = {
 _REPORT = {
     "ar": ("سؤال المستخدم: \"{q}\"\n\nاكتب إجابتك بالعربية فقط.\n{detail}\n\n{rules}\n\n"
            "المصادر:\n--------------------\n{ctx}\n--------------------\n\n"
-           "اكتب الإجابة بتنسيق Markdown (عناوين وجمل قصيرة)، وفي آخرها {tail}"),
+           "اكتب الإجابة بتنسيق Markdown (عناوين ونقاط قصيرة)، وفي آخرها {tail}"),
     "en": ("User question: \"{q}\"\n\nWrite your answer in English only.\n{detail}\n\n{rules}\n\n"
            "Sources:\n--------------------\n{ctx}\n--------------------\n\n"
-           "Write the answer in Markdown (headings and short sentences), and at the end {tail}"),
+           "Write the answer in Markdown (headings and short points), and at the end {tail}"),
 }
 _TAIL = {
     "ar": {"quotes": "قسم الاقتباسات.", "none": "لا تضف قسماً للمصادر (يضيفه التطبيق)."},

@@ -1,7 +1,7 @@
 """
 sources.py - أدوات المصادر (الخطوة 3 أ): قراءة الصفحات، ذاكرة KV، الإحالات،
 تصنيف المقاطع، كشف التكرار، فحص الاقتباسات، وبناء قائمة المصادر.
-ملف جديد: لا يستدعيه app.py الحالي.
+الدفعة الأولى: سياق حول كل جملة مختارة، تحقق أدق للاقتباسات، وسبب فشل القراءة.
 """
 from __future__ import annotations
 
@@ -283,6 +283,23 @@ def extract_links(page_html: str, base_url: str, site: Optional[dict]) -> dict[s
 
 
 # ---------- قراءة الصفحات ----------
+def fail_reason(status: str) -> str:
+    """سبب مختصر مفهوم لفشل قراءة صفحة."""
+    if re.search(r"HTTP (401|403)\b", status):
+        return "الموقع حجب القراءة"
+    if "HTTP 404" in status:
+        return "الصفحة غير موجودة"
+    if "429" in status:
+        return "تجاوز معدل الطلبات"
+    if "Timeout" in status:
+        return "انتهت المهلة"
+    if re.search(r"HTTP 5\d\d", status):
+        return "خطأ في خادم الموقع"
+    if "ConnectionError" in status:
+        return "تعذر الاتصال"
+    return "لم يُستخرج نص"
+
+
 def _decode(r: requests.Response) -> str:
     enc = (r.encoding or "").lower()
     r.encoding = "utf-8" if enc in ("", "iso-8859-1") else r.encoding
@@ -338,6 +355,8 @@ def fetch_doc(url: str, max_chars: int = 6000, want_links: bool = False,
     if links:
         doc.update(referred=links["referred"], related=links["related"], method=links["method"])
     doc.update(text=text[:max_chars] if len(text) >= 50 else "", status=" | ".join(status))
+    if not doc["text"]:
+        doc["status"] = fail_reason(doc["status"])
     if len(text) >= 300:
         payload = {"t": text[:12000], "title": doc["title"], "ts": int(time.time())}
         if links is not None:
@@ -376,15 +395,22 @@ def best_passage(text: str, terms: list[str], max_chars: int = 1200) -> str:
                 idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
                 s += idf * tf[t] * 2.5 / (tf[t] + 1.5 * (0.25 + 0.75 * len(d) / avg))
         scored.append((s, i))
-    chosen, total = [], 0
+    # كل جملة مختارة تأتي مع ما قبلها وما بعدها حتى لا يسقط شرط أو سياق
+    chosen: set[int] = set()
+    total = 0
     for s, i in sorted(scored, reverse=True):
         if s <= 0 and chosen:
             break
-        if total + len(sents[i]) > max_chars and chosen:
-            continue
-        chosen.append(i)
-        total += len(sents[i])
-    return " ".join(sents[i] for i in sorted(chosen))[:max_chars]
+        for j in (i, i + 1, i - 1):
+            if 0 <= j < len(sents) and j not in chosen and (not chosen or total + len(sents[j]) <= max_chars):
+                chosen.add(j)
+                total += len(sents[j])
+    out, prev = "", None
+    for i in sorted(chosen):
+        # «…» تفصل المقاطع غير المتجاورة
+        out += ("" if prev is None else (" " if i == prev + 1 else " … ")) + sents[i]
+        prev = i
+    return out[:max_chars]
 
 
 # ---------- المجموعات وكشف التكرار ----------
@@ -441,13 +467,24 @@ def verify_quotes(quotes_text: str, sources: list[dict]) -> list[dict]:
             for s in sources}
     out = []
     for line in (quotes_text or "").splitlines():
-        m = re.match(r"\s*[-*]?\s*\[(\d+)\]\s*[«\"“](.+?)[»\"”]\s*$", line.strip())
+        m = re.match(r"\s*(?:[-*•]|\d+[.)])?\s*\[(\d+)\]\s*:?\s*[«\"“](.+)[»\"”]\s*[.،]?\s*$", line.strip())
         if not m:
             continue
         n, q = int(m.group(1)), re.sub(r"\s+", " ", m.group(2)).strip()
         q_core = norm_ar(q.strip(" .…"))
         ok = bool(q_core) and n in by_n and q_core in by_n[n]
         out.append({"n": n, "quote": q, "ok": ok, "known": n in by_n})
+    return out
+
+
+def unverified_points(body: str, checks: list[dict]) -> list[str]:
+    """نقاط في الإجابة لا يوجد لأي من مصادرها اقتباس مطابق حرفياً."""
+    ok = {c["n"] for c in checks if c["ok"]}
+    out = []
+    for line in (body or "").splitlines():
+        nums = cited_numbers(line)
+        if nums and not ok.intersection(nums):
+            out.append(line.strip(" -*"))
     return out
 
 

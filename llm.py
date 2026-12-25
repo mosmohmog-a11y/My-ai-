@@ -1,7 +1,7 @@
 """
 llm.py - طبقة الاتصال بالنماذج (الخطوة 1)
 أربع منصات: Cloudflare ثم Groq ثم OpenRouter ثم Google.
-ملف جديد: لا يستدعيه app.py الحالي، فلا يتأثر التطبيق قبل الخطوة 4.
+الدفعة الأولى (25-12): حدود مخرجات أكبر، وتصنيف سبب الفشل، ولا إعادة محاولة تلقائية.
 """
 from __future__ import annotations
 
@@ -30,12 +30,13 @@ VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 FAST_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
 REVIEWER_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 
-SMALL_MAX_TOKENS = 1500
-VISION_MAX_TOKENS = 1200
-BIG_MAX_TOKENS = 4000      # النماذج التي "تفكر" تستهلك جزءاً منه قبل الكتابة
-REVIEW_MAX_TOKENS = 1200
+SMALL_MAX_TOKENS = 2000    # النموذج السريع (Granite)
+VISION_MAX_TOKENS = 4000   # حتى لا يُقطع النص المستخرج من الصفحات الطويلة
+BIG_MAX_TOKENS = 8000      # النماذج التي "تفكر" تستهلك جزءاً منه قبل الكتابة
+RETRY_MAX_TOKENS = 16000   # يُستعمل فقط عندما يضغط المستخدم زر "حد أكبر"
+REVIEW_MAX_TOKENS = 8000
 WEAK_MIN_CHARS = 400
-REVIEW_INPUT_CHARS = 6000
+REVIEW_INPUT_CHARS = 12000
 
 # اسم معامل حد المخرجات لكل منصة (موثّق: Groq و Cloudflare حديثاً،
 # وGoogle يذكر max_tokens. OpenRouter: max_tokens هو الأشهر).
@@ -191,6 +192,27 @@ def _extract(data: dict) -> tuple[Optional[str], Optional[str], bool]:
     return None, None, False
 
 
+def error_kind(err: Optional[str]) -> Optional[str]:
+    """نوع الفشل: length | timeout | quota | auth | model | network | empty | other."""
+    if not err:
+        return None
+    if "ارفع الحد" in err:
+        return "length"
+    if "المهلة" in err or "(408)" in err or "(504)" in err:
+        return "timeout"
+    if "(429)" in err or "(402)" in err:
+        return "quota"
+    if "(401)" in err or "(403)" in err:
+        return "auth"
+    if "(404)" in err:
+        return "model"
+    if "الشبكة" in err:
+        return "network"
+    if "فارغة" in err:
+        return "empty"
+    return "other"
+
+
 # ---------- Cloudflare ----------
 def _cf_token_param(model: str) -> str:
     # Granite وLlama يستعملان max_tokens. GLM وGemma يستعملان max_completion_tokens.
@@ -216,11 +238,16 @@ def _call_cloudflare(model: str, messages: list, temperature: float,
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
     res = data.get("result") if isinstance(data.get("result"), dict) else {}
+    usage = (res or {}).get("usage")
+    # بعض الردود بلا finish_reason: نستدل على القطع من عدد التوكنات
+    used = (usage or {}).get("completion_tokens")
+    if not finish and max_tokens and used and used >= max_tokens:
+        finish = "length"
     err = None
     if not text:
         err = ("انتهى حد المخرجات أثناء التفكير قبل كتابة الإجابة. ارفع الحد."
                if (only_reasoning or _finish_info(finish)) else "استجابة فارغة.")
-    return {"text": text, "error": err, "finish": finish, "usage": (res or {}).get("usage")}
+    return {"text": text, "error": err, "finish": finish, "usage": usage}
 
 
 # ---------- Groq / OpenRouter / Google ----------
@@ -262,13 +289,15 @@ def _call_openai_compatible(platform: str, model: str, messages: list,
 # ---------- الدالة الموحدة ----------
 def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = None,
          temperature: float = 0.2, max_tokens: Optional[int] = BIG_MAX_TOKENS,
-         timeout: int = 150, retries: int = 2) -> dict[str, Any]:
+         timeout: int = 150, retries: int = 1) -> dict[str, Any]:
     """
     يُرجع: ok, text, platform, model, error, finish_reason, truncated, usage.
     truncated: True قُطعت بسبب الحد، False انتهت طبيعياً، None غير معروف.
+    وأيضاً: error_kind, max_tokens, elapsed (بالثواني).
     """
     base = {"ok": False, "text": None, "platform": platform, "model": model or "",
-            "error": None, "finish_reason": None, "truncated": None, "usage": None}
+            "error": None, "finish_reason": None, "truncated": None, "usage": None,
+            "error_kind": None, "max_tokens": max_tokens, "elapsed": 0.0}
     if platform not in available_platforms():
         label = PLATFORM_LABELS.get(platform, platform)
         base["error"] = f"المنصة {label} غير متاحة (لا مفتاح في الأسرار)."
@@ -279,6 +308,7 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
         base["error"] = "لم يُحدَّد اسم النموذج لهذه المنصة."
         return base
 
+    started = time.time()
     last_err: Optional[str] = None
     for attempt in range(max(1, retries)):
         try:
@@ -287,12 +317,17 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
             else:
                 out = _call_openai_compatible(platform, mdl, messages, temperature,
                                               max_tokens, timeout)
+            # تُحفظ معلومات آخر محاولة حتى عند الفشل (للتفاصيل التقنية)
+            base.update(finish_reason=out["finish"], usage=out["usage"],
+                        truncated=_finish_info(out["finish"]))
             if out["text"]:
+                base.update(elapsed=round(time.time() - started, 1))
                 base.update(ok=True, text=out["text"], finish_reason=out["finish"],
                             truncated=_finish_info(out["finish"]), usage=out["usage"])
                 return base
             last_err = out["error"] or "استجابة فارغة."
-            log_error(f"[{platform}] {last_err}")
+            log_error(f"[{platform}] {last_err} model={mdl} finish={out['finish']} "
+                      f"usage={out['usage']}")
             if any(c in last_err for c in ("(429)", "(401)", "(402)", "(403)", "(404)")):
                 break
             if "ارفع الحد" in last_err:
@@ -308,6 +343,8 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
         if attempt < retries - 1:
             time.sleep(2)
     base["error"] = last_err or "فشل الطلب."
+    base["error_kind"] = error_kind(base["error"])
+    base["elapsed"] = round(time.time() - started, 1)
     return base
 
 
@@ -328,6 +365,8 @@ def describe_image(b64: str, mime: str = "image/jpeg") -> Optional[str]:
             if out["error"]:
                 log_error(f"[vision] {out['error']}")
             if out["text"]:
+                if _finish_info(out["finish"]):
+                    log_error("[vision] النص المستخرج مقطوع عند حد المخرجات.")
                 return out["text"].strip()
         except Exception as e:  # noqa: BLE001
             log_error(f"[vision] {e}")
@@ -336,26 +375,10 @@ def describe_image(b64: str, mime: str = "image/jpeg") -> Optional[str]:
 
 
 # ---------- النموذج السريع ----------
-def call_fast(messages: list, temperature: float = 0.2) -> dict[str, Any]:
-    """Granite على Cloudflare بحد 1500. يُرجع نفس شكل chat()."""
-    base = {"ok": False, "text": None, "platform": "cloudflare", "model": FAST_MODEL,
-            "error": None, "finish_reason": None, "truncated": None, "usage": None}
-    if not _cf_ready():
-        base["error"] = "Cloudflare غير مهيأة."
-        return base
-    try:
-        out = _call_cloudflare(FAST_MODEL, messages, temperature, SMALL_MAX_TOKENS, 90)
-    except Exception as e:  # noqa: BLE001
-        log_error(f"[fast] {e}")
-        base["error"] = str(e)
-        return base
-    if out["text"]:
-        base.update(ok=True, text=out["text"], finish_reason=out["finish"],
-                    truncated=_finish_info(out["finish"]), usage=out["usage"])
-    else:
-        base["error"] = out["error"]
-        log_error(f"[fast] {out['error']}")
-    return base
+def call_fast(messages: list, temperature: float = 0.2,
+              max_tokens: int = SMALL_MAX_TOKENS) -> dict[str, Any]:
+    """Granite على Cloudflare. يُرجع نفس شكل chat()."""
+    return chat(messages, "cloudflare", FAST_MODEL, temperature, max_tokens, 90)
 
 
 def is_weak(answer: Optional[str], truncated: Optional[bool] = None) -> bool:
@@ -375,10 +398,12 @@ def is_weak(answer: Optional[str], truncated: Optional[bool] = None) -> bool:
 
 
 def should_use_fast(query: str, category: str, detailed: bool, has_file: bool,
-                    platform: str = "cloudflare") -> bool:
-    """السريع للأسئلة العامة البسيطة فقط، وعلى Cloudflare فقط."""
+                    platform: str = "cloudflare", forced: bool = False) -> bool:
+    """السريع للأسئلة العامة البسيطة، أو لكل سؤال عند الفرض. على Cloudflare فقط."""
     if platform != "cloudflare" or not fast_available():
         return False
+    if forced:
+        return True
     if detailed or has_file or category != "general":
         return False
     q = (query or "").strip()
@@ -390,7 +415,8 @@ def should_use_fast(query: str, category: str, detailed: bool, has_file: bool,
 
 
 # ---------- مراجع تحذيري ----------
-def reviewer_warnings(question: str, answer: str, sources_text: str = "") -> dict[str, Any]:
+def reviewer_warnings(question: str, answer: str, sources_text: str = "",
+                      max_tokens: Optional[int] = None) -> dict[str, Any]:
     """
     يُرجع: status (ok | notes | failed | unavailable)، notes (قائمة)،
     partial (True إن لم تُراجَع الإجابة كلها)، error.
@@ -403,16 +429,17 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "") -> dic
     src = sources_text or ""
     res["partial"] = len(ans) > REVIEW_INPUT_CHARS or len(src) > REVIEW_INPUT_CHARS
     prompt = (
-        "أنت مراجع تحذيري. اقرأ السؤال والإجابة والمصادر. أعد قائمة نقاط قصيرة "
-        "(سطر لكل نقطة) عن الجمل التي تبدو غير مسندة، أو تخالف المصادر، أو "
-        "فيها رقم لا يوجد في المصادر. لا تعد كتابة الإجابة. "
+        "أنت مراجع تحذيري. قارن الإجابة بالمصادر. أعد سطراً قصيراً لكل مشكلة، "
+        "مبتدئاً برقم النقطة إن وُجد: كلام لا تسنده المصادر أو يخالفها، رقم غير "
+        "موجود فيها، شرط أو استثناء سقط، خلاف بين العلماء دُمج أو أُغفل، حالة "
+        "خاصة عُممت، تعارض بين النقاط. لا تعد كتابة الإجابة. "
         "إن لم تجد شيئاً فاكتب فقط: لا ملاحظات.\n\n"
         f"السؤال:\n{question}\n\nالإجابة:\n{ans[:REVIEW_INPUT_CHARS]}\n\n"
         f"المصادر:\n{src[:REVIEW_INPUT_CHARS]}"
     )
     try:
         out = _call_cloudflare(REVIEWER_MODEL, [{"role": "user", "content": prompt}],
-                               0.1, REVIEW_MAX_TOKENS, 90)
+                               0.1, max_tokens or REVIEW_MAX_TOKENS, 150)
     except Exception as e:  # noqa: BLE001
         log_error(f"[reviewer] {e}")
         res.update(status="failed", error=str(e))
@@ -425,6 +452,6 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "") -> dic
     if text.replace(".", "").strip() == "لا ملاحظات":
         res["status"] = "ok"
         return res
-    notes = [ln.strip(" -*\t") for ln in text.splitlines() if ln.strip()][:6]
+    notes = [ln.strip(" -*\t") for ln in text.splitlines() if ln.strip()][:10]
     res.update(status="notes", notes=notes)
     return res
