@@ -18,6 +18,9 @@ AGENT_PROMPT = """أنت "الوكيل المركزي". المستخدم سأل:
     "requires_clarification": true,
     "clarification_question": "السؤال هنا أو null",
     "intent": "المجال",
+    "topic": "الموضوع الرئيسي بلغة المستخدم",
+    "wanted": "المطلوب تحديداً بلغة المستخدم (حكم، علاج، سبب، تعريف...)",
+    "population": "الفئة المقصودة إن ذكرها المستخدم (طفل، حامل...) وإلا null",
     "search_query": "البحث الدقيق بالإنجليزية",
     "keywords_en": ["k1", "k2"],
     "keywords_ar": ["كلمة من نص السؤال", "كلمة أخرى"]
@@ -122,7 +125,10 @@ _MED_RULES_AR = (
     "قواعد صارمة (أسئلة طبية):\n"
     "1. الأرقام (جرعات، مدد، نسب، أعمار) تنقل حرفياً من مصدر مرفق مع رقمه [n] ومع كل شرط يخصها. "
     "وإن لم ترد فاكتب: «لم أجد الرقم في المصادر».\n"
-    "2. الإجابة نقاط مجمعة تحت عنوان لكل حالة (### اسم الحالة). كل نقطة معلومة واحدة قصيرة ثم [n].\n"
+    "2. الإجابة نقاط مجمعة تحت عنوان لكل محور (### اسم المحور). كل نقطة جملة أو جملتان كاملتان بشروطها ثم [n].\n"
+    "غطِّ كل ما في المصادر متعلقاً بالسؤال ولا تكتف بنقطة أو نقطتين: خيارات العلاج، وطريقة الاستعمال "
+    "والجرعات الواردة، ومن يُمنع منه، والتحذيرات، ومتى يُراجع الطبيب. وإن كان السؤال عاماً فأضف الأسباب "
+    "والأعراض. ولا تكرر، ولا تضف ما ليس في المصادر.\n"
     "3. لا تعمم ما يخص فئة (أطفال، حوامل، مرضى بعينهم) على غيرها.\n"
     "4. الجملة التي لا يسندها مصدر ابدأها بالرمز 🧠، ولا يجوز ذلك للأرقام.\n"
     "5. لا تقو ادعاء المصدر. واذكر نوع الدليل إن ذكر، وميز دراسات البشر عن الحيوان والمختبر.\n"
@@ -134,7 +140,11 @@ _MED_RULES_EN = (
     "Strict rules (medical questions):\n"
     "1. Numbers (doses, durations, percentages, ages) are copied exactly from a provided source with [n] and every "
     "condition attached. Otherwise write: \"Number not found in the sources\".\n"
-    "2. Answer in points grouped under one heading per case (### case). One short fact per point, then [n].\n"
+    "2. Answer in points grouped under one heading per theme (### theme). Each point is one or two complete "
+    "sentences with their conditions, then [n].\n"
+    "Cover everything in the sources that relates to the question, not just one or two points: treatment "
+    "options, use and stated doses, who must avoid it, warnings, when to see a doctor; add causes and "
+    "symptoms if the question is general. Do not repeat or add anything not in the sources.\n"
     "3. Never extend what applies to one group (children, pregnancy, specific patients) to others.\n"
     "4. Start any unsupported sentence with 🧠; never allowed for numbers.\n"
     "5. Do not strengthen claims. Mention the evidence type if stated; separate human from animal or lab findings.\n"
@@ -288,13 +298,44 @@ def needs_model(category: Optional[str], ctx: Optional[str]) -> bool:
     return True
 
 
+def focus_text(focus: Optional[dict], ar: bool) -> str:
+    """توجيه النموذج إلى المطلوب (من تحليل الوكيل)."""
+    def val(k: str) -> str:
+        v = str((focus or {}).get(k) or "").strip()
+        return "" if v.lower() in ("null", "none") else v[:200]
+
+    topic, wanted, pop = val("topic"), val("wanted"), val("population")
+    if not (topic or wanted):
+        return ""
+    if ar:
+        return ("التركيز:\n"
+                + (f"- الموضوع الرئيسي: {topic}\n" if topic else "")
+                + (f"- المطلوب: {wanted}\n" if wanted else "")
+                + (f"- الفئة المقصودة: {pop} (قدّم ما يخصها، ولا تعمم عليها ما يخص غيرها)\n" if pop else "")
+                + "- أجب عن المطلوب أولاً. لا تذكر موضوعاً فرعياً إلا إذا كان يخدم الإجابة.\n"
+                "- لا يعد من الفرعيات شرط أو استثناء أو تحذير يتعلق بالمطلوب.\n"
+                "- ما كان توضيح المستخدم في السؤال مخالفاً لهذا فالعبرة بتوضيحه.\n"
+                "- المصدر الموسوم بأنه محال إليه لا يُستعمل إلا إن أجاب عن المطلوب، واكتب بعد رقمه (إحالة).")
+    return ("Focus:\n"
+            + (f"- Topic: {topic}\n" if topic else "")
+            + (f"- Wanted: {wanted}\n" if wanted else "")
+            + (f"- Population: {pop} (prioritise it; do not apply other groups' facts to it)\n" if pop else "")
+            + "- Answer what is wanted first. Mention a side topic only if it serves the answer.\n"
+            "- Conditions, exceptions and warnings about what is wanted are not side topics.\n"
+            "- The user's clarification in the question overrides this.\n"
+            "- Use a referred-to source only if it answers what is wanted, and write (referral) after its number.")
+
+
 def build_report(category: Optional[str], ar: bool, q: str, ctx: str,
-                 detailed: bool = False) -> list[dict]:
+                 detailed: bool = False, focus: Optional[dict] = None) -> list[dict]:
     b, lg = branch(category), _lang(ar)
     quotes = QUOTES_TITLE_AR if ar else QUOTES_TITLE_EN
     title = quotes.replace("## ", "")
     rules = _RULES[b][lg].format(quotes=title)
     tail = _TAIL[lg]["quotes"] if b in ("religious", "medical") else _TAIL[lg]["none"]
+    extra = focus_text(focus, ar)
+    if extra:
+        rules = f"{rules}\n\n{extra}"
     user = _REPORT[lg].format(q=q, detail=DETAIL[lg][bool(detailed)], rules=rules,
                               ctx=ctx or "NO_SEARCH_RESULTS", tail=tail)
     return [{"role": "system", "content": SYS[b][lg]}, {"role": "user", "content": user}]

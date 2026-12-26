@@ -92,27 +92,58 @@ def extract_file_text(f):
 
 
 # ---------- الإعدادات: المنصة والنموذج ----------
-def settings():
-    """يُرجع (المنصة، النموذج، مراجعة العام؟)."""
+OTHER = "✏️ اسم آخر…"
+
+
+def pick_model(role, title, start_platform, start_model):
+    """اختيار منصة ونموذج لدور (الكبير أو السريع). يبقى خلال الجلسة."""
     opts = llm.platform_options()
     ids = [p for p, _ in opts]
     labels = dict(opts)
+    saved = st.session_state.setdefault("picked", {})
+    st.markdown(f"**{title}**")
+    plat = saved.get((role, "platform"), start_platform)
+    plat = st.selectbox("المنصة:", ids, index=ids.index(plat) if plat in ids else 0,
+                        format_func=lambda p: labels.get(p, p), key=f"plat_{role}")
+    saved[(role, "platform")] = plat
+    free = plat == "openrouter" and st.checkbox("المجانية فقط", value=True, key=f"free_{role}")
+    default = saved.get((role, plat)) or (start_model if plat == start_platform
+                                          else llm.default_model_for(plat))
+    models = llm.list_models(plat, free)
+    if models:
+        choices = models + [OTHER]
+        index = choices.index(default) if default in choices else len(choices) - 1
+        model = st.selectbox("النموذج:", choices, index=index, key=f"list_{role}_{plat}_{int(free)}")
+    else:
+        st.caption("تعذر جلب قائمة النماذج من المنصة. اكتب الاسم يدوياً.")
+        model = OTHER
+    if model == OTHER:
+        model = st.text_input("اكتب اسم النموذج:", value=default, key=f"text_{role}_{plat}").strip()
+    model = model or default
+    saved[(role, plat)] = model
+    return plat, model
+
+
+def settings():
+    """يُرجع (منصة الكبير، نموذجه، مراجعة العام؟)، ويحفظ اختيار السريع."""
     with st.expander("⚙️ الإعدادات (المنصة والنموذج)"):
-        plat = st.selectbox("المنصة:", ids, format_func=lambda p: labels.get(p, p), key="platform_sel")
-        model = st.text_input("اسم النموذج (قابل للتعديل):", value=llm.default_model_for(plat),
-                              key=f"model_{plat}").strip()
+        first = llm.available_platforms()[0]
+        plat, model = pick_model("big", "🧠 النموذج الكبير", first, llm.default_model_for(first))
+        fp, fm = llm.fast_selection()
+        fp, fm = pick_model("fast", "⚡ النموذج السريع", fp, fm)
+        llm.set_fast(fp, fm)
+        st.divider()
         review_general = st.checkbox("مراجعة الإجابات العامة بنموذج آخر (تستهلك حصة إضافية)", value=False,
                                      key="review_general")
-        if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast",
-                       disabled=(plat != "cloudflare")):
-            st.warning("النموذج السريع صغير، وقد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
-        if plat != "cloudflare":
-            st.caption("النموذج السريع والمراجع والصور تبقى على Cloudflare.")
+        if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast"):
+            st.warning("النموذج السريع قد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
+        st.caption("المراجع وقراءة الصور تبقى على Cloudflare.")
         for c in ("religious", "medical"):
-            w = llm.training_data_warning(plat, c)
-            if w:
-                st.warning(w)
-    return plat, (model or llm.default_model_for(plat)), review_general
+            for p in dict.fromkeys((plat, fp)):
+                w = llm.training_data_warning(p, c)
+                if w:
+                    st.warning(w)
+    return plat, model, review_general
 
 
 def local_category(q):
@@ -170,9 +201,10 @@ def fail_box(r, key):
 def ask(msgs, plat, model, fast, max_tokens=None):
     """استدعاء واحد دون إعادة تلقائية."""
     if fast:
-        return llm.chat(msgs, "cloudflare", llm.FAST_MODEL, 0.2,
-                        max_tokens or llm.SMALL_MAX_TOKENS,
-                        240 if (max_tokens or 0) > llm.BIG_MAX_TOKENS else 90)
+        fp, fm = llm.fast_selection()
+        mt = max_tokens or llm.fast_limit(fm)
+        timeout = 240 if mt > llm.BIG_MAX_TOKENS else (150 if mt > llm.SMALL_MAX_TOKENS else 90)
+        return llm.chat(msgs, fp, fm, 0.2, mt, timeout)
     mt = max_tokens or llm.BIG_MAX_TOKENS
     return llm.chat(msgs, plat, model, max_tokens=mt, timeout=240 if mt > llm.BIG_MAX_TOKENS else 150)
 
@@ -227,7 +259,9 @@ def stage1(plat, model):
     q = user_input.strip()
     allow_train = True
     cat0 = local_category(q) if q else "general"
-    warn = llm.training_data_warning(plat, cat0)
+    # الديني والطبي والإجباري قد يذهبان إلى منصة السريع أيضاً
+    warn = (llm.training_data_warning(plat, cat0)
+            or llm.training_data_warning(llm.fast_selection()[0], cat0))
     if warn:
         st.error(warn)
         allow_train = st.checkbox("أفهم ذلك وأسمح بإرسال هذا السؤال إلى هذه المنصة", key="allow_train")
@@ -367,10 +401,10 @@ def generate(data, cat, ar, plat, model, review_general):
         ss.result = dict(answer="", category=cat, sources=srcs["sources"], notices=srcs["notices"],
                          debug=srcs["debug"], context="", failures=srcs.get("failures", []), empty=True)
         return
-    msgs = P.build_report(cat, ar, ss.original_query, srcs["context"], ss.detail_requested)
+    msgs = P.build_report(cat, ar, ss.original_query, srcs["context"], ss.detail_requested, focus=data)
     strict = cat in ("religious", "medical")
     forced = bool(ss.get("force_fast"))
-    can_fast = plat == "cloudflare" and llm.fast_available()
+    can_fast = llm.fast_available()
     fast = run.get("fast")
     if fast is None:  # الديني والطبي: السريع يستخلص، وGemma يراجع
         fast = can_fast and (strict or llm.should_use_fast(
@@ -586,7 +620,7 @@ def followup(ar, cat, plat, model):
         st.warning(P.none_found(cat, ar))
         return
     recent = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in ss.chat_history[:-1][-4:])
-    fast = plat == "cloudflare" and llm.fast_available() and (strict or bool(ss.get("force_fast")))
+    fast = llm.fast_available() and (strict or bool(ss.get("force_fast")))
     ss.fu_job = {"msgs": P.build_followup(cat, ar, q, sr["context"], ss.main_answer, recent),
                  "sources": sr["sources"], "fast": fast}
     answer_followup(ar, cat, plat, model)
@@ -603,6 +637,8 @@ def stage3(plat, model, review_general):
         key = "keywords_ar" if cat == "religious" else "keywords_en"
         st.write(f"**الكلمات المفتاحية (للبحث):** {', '.join(data.get(key, []))}")
         st.write(f"**السؤال المقطر:** `{ss.distilled_query}`")
+        if data.get("topic") or data.get("wanted"):
+            st.write(f"**الموضوع:** {data.get('topic')} · **المطلوب:** {data.get('wanted')}")
         st.write(f"**مستوى التفصيل المطلوب:** {'مفصل وموسع' if ss.detail_requested else 'عادي (مركز)'}")
         if ss.detected_url:
             st.write(f"**رابط مباشر مكتشف:** {ss.detected_url}")

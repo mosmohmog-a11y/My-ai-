@@ -29,8 +29,21 @@ DEFAULT_MODELS = {
 VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 FAST_MODEL = "@cf/ibm-granite/granite-4.0-h-micro"
 REVIEWER_MODEL = "@cf/google/gemma-4-26b-a4b-it"
+# نماذج Cloudflare المعروفة (تُضاف غيرها يدوياً من الواجهة)
+CF_MODELS = [
+    "@cf/zai-org/glm-4.7-flash",
+    FAST_MODEL,
+    REVIEWER_MODEL,
+    "@cf/qwen/qwen3.8-27b",
+]
+_LIST_URLS = {
+    "groq": "https://api.groq.com/openai/v1/models",
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+}
+_NOT_CHAT = ("embed", "whisper", "tts", "guard", "audio", "image", "imagen", "veo", "orpheus")
 
-SMALL_MAX_TOKENS = 2000    # النموذج السريع (Granite)
+SMALL_MAX_TOKENS = 3000    # النموذج السريع (Granite)
 VISION_MAX_TOKENS = 4000   # حتى لا يُقطع النص المستخرج من الصفحات الطويلة
 BIG_MAX_TOKENS = 8000      # النماذج التي "تفكر" تستهلك جزءاً منه قبل الكتابة
 RETRY_MAX_TOKENS = 16000   # يُستعمل فقط عندما يضغط المستخدم زر "حد أكبر"
@@ -128,8 +141,58 @@ def reviewer_available() -> bool:
     return _cf_ready()
 
 
+def fast_selection() -> tuple[str, str]:
+    """(منصة، نموذج) السريع: اختيار الجلسة، ثم الأسرار، ثم Granite على Cloudflare."""
+    try:
+        sel = st.session_state.get("_fast_sel")
+    except Exception:
+        sel = None
+    if sel and sel[0] and sel[1]:
+        return sel
+    try:
+        p = str(st.secrets.get("FAST_PLATFORM", "") or "") or "cloudflare"
+        m = str(st.secrets.get("FAST_MODEL", "") or "")
+    except Exception:
+        p, m = "cloudflare", ""
+    return p, (m or (FAST_MODEL if p == "cloudflare" else default_model_for(p)))
+
+
+def set_fast(platform: str, model: str) -> None:
+    st.session_state["_fast_sel"] = (platform, model)
+
+
+def fast_limit(model: str) -> int:
+    """Granite يكفيه الحد الصغير؛ غيره قد "يفكر" فيحتاج الحد الكبير."""
+    return SMALL_MAX_TOKENS if "granite" in (model or "").lower() else BIG_MAX_TOKENS
+
+
 def fast_available() -> bool:
-    return _cf_ready()
+    return fast_selection()[0] in available_platforms()
+
+
+def list_models(platform: str, free_only: bool = False) -> list[str]:
+    """أسماء نماذج المنصة. قائمة فارغة إن فشل الجلب (تُكتب يدوياً)."""
+    if platform == "cloudflare":
+        return list(CF_MODELS)
+    cache = st.session_state.setdefault("_model_lists", {})
+    ids = cache.get(platform)
+    if ids is None:
+        _, key = _openai_target(platform)
+        try:
+            r = requests.get(_LIST_URLS[platform], headers={"Authorization": f"Bearer {key}"}, timeout=15)
+            if r.status_code != 200:
+                log_error(f"[{platform}] قائمة النماذج: HTTP {r.status_code}")
+                return []
+            ids = sorted({str(m.get("id", "")).removeprefix("models/")
+                          for m in (r.json() or {}).get("data", []) if m.get("id")})
+            ids = [i for i in ids if not any(x in i.lower() for x in _NOT_CHAT)]
+        except Exception as e:  # noqa: BLE001
+            log_error(f"[{platform}] قائمة النماذج: {type(e).__name__}")
+            return []
+        cache[platform] = ids
+    if platform == "openrouter" and free_only:
+        return [i for i in ids if i.endswith(":free")]
+    return list(ids)
 
 
 def training_data_warning(platform: str, category: str) -> Optional[str]:
@@ -376,9 +439,10 @@ def describe_image(b64: str, mime: str = "image/jpeg") -> Optional[str]:
 
 # ---------- النموذج السريع ----------
 def call_fast(messages: list, temperature: float = 0.2,
-              max_tokens: int = SMALL_MAX_TOKENS) -> dict[str, Any]:
-    """Granite على Cloudflare. يُرجع نفس شكل chat()."""
-    return chat(messages, "cloudflare", FAST_MODEL, temperature, max_tokens, 90)
+              max_tokens: Optional[int] = None) -> dict[str, Any]:
+    """النموذج السريع المختار. يُرجع نفس شكل chat()."""
+    platform, model = fast_selection()
+    return chat(messages, platform, model, temperature, max_tokens or fast_limit(model), 90)
 
 
 def is_weak(answer: Optional[str], truncated: Optional[bool] = None) -> bool:
@@ -399,8 +463,8 @@ def is_weak(answer: Optional[str], truncated: Optional[bool] = None) -> bool:
 
 def should_use_fast(query: str, category: str, detailed: bool, has_file: bool,
                     platform: str = "cloudflare", forced: bool = False) -> bool:
-    """السريع للأسئلة العامة البسيطة، أو لكل سؤال عند الفرض. على Cloudflare فقط."""
-    if platform != "cloudflare" or not fast_available():
+    """السريع للأسئلة العامة البسيطة، أو لكل سؤال عند الفرض."""
+    if not fast_available():
         return False
     if forced:
         return True

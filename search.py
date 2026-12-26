@@ -272,7 +272,7 @@ def _religious_search(q: str, ar: bool, notices: list[str], tier: str) -> list[d
 
 
 def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed: bool,
-                    expand: bool, debug: list[str]) -> list[dict]:
+                    expand: bool, wide: bool, debug: list[str]) -> list[dict]:
     limit = 16 if detailed else 12
     parents = []
     if expand:
@@ -297,6 +297,9 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
         else:
             s["in_context"], s["fail"] = False, str(d["status"])
     have = {s["url"] for s in srcs}
+    # الإحالات تُقرأ فقط عند طلب توسيع البحث أو إن لم تكف الفتاوى الأصلية
+    enough = sum(1 for s in srcs if s["read"] and relevance(s["title"], question) > 0)
+    read_refs = wide or enough < ENOUGH_PRIORITY
     extra: list[dict] = []
     ref_jobs = []
     for p, d in zip(to_read, docs):
@@ -305,7 +308,13 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
         for lk in d.get("referred", [])[:S.REF_CAP]:
             if lk["url"] not in have:
                 have.add(lk["url"])
-                ref_jobs.append((p, lk))
+                if read_refs:
+                    ref_jobs.append((p, lk))
+                else:
+                    extra.append(_mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
+                                     site_key=p["site_key"], tier=p["tier"], rank=p["rank"],
+                                     kind="fatwa", relation="referred", parent=p["url"],
+                                     in_context=False))
         for lk in d.get("related", [])[:S.REL_CAP]:
             if lk["url"] not in have:
                 have.add(lk["url"])
@@ -345,7 +354,7 @@ def _religious_branch(question: str, terms: list[str], ar: bool, detailed: bool,
         if found:
             t = time.time()
             allsrc += _read_religious(found, terms, question, detailed,
-                                      expand and tier == "priority", debug)
+                                      expand and tier == "priority", wide, debug)
             timings["read"] = round(timings.get("read", 0) + time.time() - t, 1)
     order = {id(s): i for i, s in enumerate(allsrc)}
     allsrc.sort(key=lambda s: (s["rank"], _REL_ORDER.get(s["relation"], 0),
