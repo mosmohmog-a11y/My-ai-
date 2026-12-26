@@ -132,14 +132,17 @@ def settings():
         fp, fm = llm.fast_selection()
         fp, fm = pick_model("fast", "⚡ النموذج السريع", fp, fm)
         llm.set_fast(fp, fm)
+        rp, rm = llm.reviewer_selection()
+        rp, rm = pick_model("rev", "🔎 النموذج المراجع", rp, rm)
+        llm.set_reviewer(rp, rm)
         st.divider()
         review_general = st.checkbox("مراجعة الإجابات العامة بنموذج آخر (تستهلك حصة إضافية)", value=False,
                                      key="review_general")
         if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast"):
             st.warning("النموذج السريع قد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
-        st.caption("المراجع وقراءة الصور تبقى على Cloudflare.")
+        st.caption("قراءة الصور تبقى على Cloudflare.")
         for c in ("religious", "medical"):
-            for p in dict.fromkeys((plat, fp)):
+            for p in dict.fromkeys((plat, fp, rp)):
                 w = llm.training_data_warning(p, c)
                 if w:
                     st.warning(w)
@@ -333,7 +336,11 @@ def split_points(body):
         if m:
             out.append((True, m.group(1).strip()))
         elif line.strip():
-            out.append((False, line.strip()))
+            # سطر مزاح تحت نقطة (مثل أرقام المصادر) يتبع النقطة نفسها
+            if out and out[-1][0] and line[:1] in (" ", "\t"):
+                out[-1] = (True, out[-1][1] + " " + line.strip())
+            else:
+                out.append((False, line.strip()))
     return out
 
 
@@ -377,6 +384,70 @@ def build_result(r, srcs, cat, review_general, question, used_fast):
     return res
 
 
+def run_extraction(srcs, question, main_q, max_tokens=None):
+    """ديني: النموذج السريع يستخلص جملاً حرفية من كل مصدر، والكود يتحقق منها ويصنفها.
+    يُرجع استجابة بشكل llm.chat() نصها نقاط جاهزة."""
+    fp, fm = llm.fast_selection()
+    live = [s for s in srcs["sources"] if s.get("in_context") and s.get("text")][:8]
+    mt = max_tokens or llm.fast_limit(fm)
+    timeout = 240 if mt > llm.BIG_MAX_TOKENS else (150 if mt > llm.SMALL_MAX_TOKENS else 90)
+
+    def one(s):
+        return llm.chat(P.build_extract(question, s.get("title", ""), s["text"]),
+                        fp, fm, 0.0, mt, timeout)
+
+    results = Q._pool(one, live, 3)
+    fails = [r for r in results if not r["ok"]]
+    base = next((r for r in results if r["ok"]), fails[0] if fails else None)
+    if base is None:
+        return dict(ok=False, text=None, platform=fp, model=fm, error="لا مصادر مقروءة للاستخراج.",
+                    finish_reason=None, truncated=None, usage=None, error_kind="empty",
+                    max_tokens=mt, elapsed=0.0)
+    if not any(r["ok"] for r in results):
+        return fails[0]
+    need = len(Q._words(main_q))
+    main, near, bad = [], [], []
+    for s, r in zip(live, results):
+        if not r["ok"]:
+            continue
+        e = S.parse_extract(r["text"])
+        if not e["ruling"]:
+            continue
+        item = dict(n=s["n"], title=s.get("title", ""), q=e["question"] or s.get("title", ""),
+                    ruling=e["ruling"],
+                    cond=e["condition"] if S.in_text(e["condition"], s["text"]) else "")
+        if not S.in_text(e["ruling"], s["text"]):
+            bad.append(item)
+            continue
+        hit = max(Q.relevance(item["q"], main_q), Q.relevance(item["title"], main_q))
+        (main if (need == 0 or hit / need >= 0.5) else near).append(item)
+
+    def point(it, show_q=False):
+        t = f"- «{it['ruling']}»"
+        if it["cond"]:
+            t += f" — الشرط: «{it['cond']}»"
+        if show_q:
+            t += f" (سؤال المصدر: {it['q']})"
+        return f"{t} [{it['n']}]"
+
+    lines = []
+    for it in main:
+        lines += [f"### {it['q']}", point(it), ""]
+    if near:
+        lines += ["### أسئلة قريبة (لا تطابق سؤالك تماماً)"] + [point(i, True) for i in near] + [""]
+    if bad:
+        lines += ["### مقتطفات لم تُطابق نص المصدر حرفياً (لا يُعتمد عليها)"] + [point(i) for i in bad] + [""]
+    if not (main or near or bad):
+        lines = ["لم يجد الاستخراج في المصادر المقروءة حكماً يتعلق بسؤالك."]
+    else:
+        lines += ["## الاقتباسات المؤيدة"] + [f"[{i['n']}] «{i['ruling']}»" for i in main + near + bad]
+    out = dict(base)
+    out.update(ok=True, text="\n".join(lines), error=None, error_kind=None,
+               truncated=True if any(r["truncated"] is True for r in results) else base["truncated"],
+               elapsed=max((r.get("elapsed") or 0) for r in results))
+    return out
+
+
 def get_sources(data, cat, ar):
     ss = st.session_state
     with st.spinner("🌐 جاري البحث في المصادر..."):
@@ -410,7 +481,11 @@ def generate(data, cat, ar, plat, model, review_general):
         fast = can_fast and (strict or llm.should_use_fast(
             ss.original_query, cat, ss.detail_requested, ss.has_uploaded_file, plat, forced))
     with st.spinner("📝 جاري صياغة الإجابة..."):
-        r = ask(msgs, plat, model, fast, run.get("max_tokens"))
+        if cat == "religious" and fast and srcs["context"]:
+            r = run_extraction(srcs, ss.distilled_query, Q.main_question(ss.distilled_query),
+                               run.get("max_tokens"))
+        else:
+            r = ask(msgs, plat, model, fast, run.get("max_tokens"))
         # التصعيد التلقائي للأسئلة العامة البسيطة فقط، ودون فرض
         if (fast and not strict and not forced and not run
                 and (not r["ok"] or llm.is_weak(r["text"], r["truncated"]))):

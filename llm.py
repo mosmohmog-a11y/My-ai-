@@ -137,8 +137,28 @@ def vision_available() -> bool:
     return _cf_ready()
 
 
+def reviewer_selection() -> tuple[str, str]:
+    """(منصة، نموذج) المراجع: اختيار الجلسة، ثم الأسرار، ثم Gemma على Cloudflare."""
+    try:
+        sel = st.session_state.get("_rev_sel")
+    except Exception:
+        sel = None
+    if sel and sel[0] and sel[1]:
+        return sel
+    try:
+        p = str(st.secrets.get("REVIEWER_PLATFORM", "") or "") or "cloudflare"
+        m = str(st.secrets.get("REVIEWER_MODEL", "") or "")
+    except Exception:
+        p, m = "cloudflare", ""
+    return p, (m or (REVIEWER_MODEL if p == "cloudflare" else default_model_for(p)))
+
+
+def set_reviewer(platform: str, model: str) -> None:
+    st.session_state["_rev_sel"] = (platform, model)
+
+
 def reviewer_available() -> bool:
-    return _cf_ready()
+    return reviewer_selection()[0] in available_platforms()
 
 
 def fast_selection() -> tuple[str, str]:
@@ -501,14 +521,10 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
         f"السؤال:\n{question}\n\nالإجابة:\n{ans[:REVIEW_INPUT_CHARS]}\n\n"
         f"المصادر:\n{src[:REVIEW_INPUT_CHARS]}"
     )
-    try:
-        out = _call_cloudflare(REVIEWER_MODEL, [{"role": "user", "content": prompt}],
-                               0.1, max_tokens or REVIEW_MAX_TOKENS, 150)
-    except Exception as e:  # noqa: BLE001
-        log_error(f"[reviewer] {e}")
-        res.update(status="failed", error=str(e))
-        return res
-    if out["error"] or not out["text"]:
+    rp, rm = reviewer_selection()
+    out = chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
+               max_tokens or REVIEW_MAX_TOKENS, 150)
+    if not out["ok"]:
         log_error(f"[reviewer] {out['error']}")
         res.update(status="failed", error=out["error"] or "استجابة فارغة.")
         return res

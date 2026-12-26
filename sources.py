@@ -477,6 +477,28 @@ def verify_quotes(quotes_text: str, sources: list[dict]) -> list[dict]:
     return out
 
 
+_EXTRACT_KEYS = {"السؤال": "question", "الحكم": "ruling", "الشرط": "condition"}
+
+
+def parse_extract(text: str) -> dict:
+    """يقرأ أسطر «السؤال/الحكم/الشرط» من رد أداة الاستخراج."""
+    out = {"question": "", "ruling": "", "condition": ""}
+    for line in (text or "").splitlines():
+        m = re.match(r"\s*[-*#•]*\s*(السؤال|الحكم|الشرط)\s*[:：]\s*(.*)$", line)
+        if m:
+            out[_EXTRACT_KEYS[m.group(1)]] = m.group(2).strip().strip("«»\"“” ")
+    for k in ("ruling", "condition"):
+        if re.sub(r"[\s.]", "", out[k]) in ("", "لايوجد"):
+            out[k] = ""
+    return out
+
+
+def in_text(piece: str, text: str) -> bool:
+    """هل القطعة موجودة حرفياً في النص (بعد توحيد الحروف والمسافات)؟"""
+    p = norm_ar(re.sub(r"\s+", " ", piece or "")).strip(" .…")
+    return bool(p) and p in norm_ar(re.sub(r"\s+", " ", text or ""))
+
+
 def unverified_points(body: str, checks: list[dict]) -> list[str]:
     """نقاط في الإجابة لا يوجد لأي من مصادرها اقتباس مطابق حرفياً."""
     ok = {c["n"] for c in checks if c["ok"]}
