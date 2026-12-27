@@ -40,20 +40,13 @@ def reset():
 def render_answer(text, is_arabic):
     if not text:
         return
-    if not is_arabic:
-        try:
-            html = _md.markdown(text, extensions=["extra", "nl2br"])
-        except Exception:
-            html = text
-        st.markdown(html.replace("<a href", '<a target="_blank" rel="noopener" href'),
-                    unsafe_allow_html=True)
-        return
     try:
         html = _md.markdown(text, extensions=["extra", "nl2br"])
     except Exception:
         html = text
     html = html.replace("<a href", '<a target="_blank" rel="noopener" href')
-    st.markdown(f'<div dir="rtl" style="text-align: right;">{html}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div dir="rtl" style="text-align: right;">{html}</div>' if is_arabic else html,
+                unsafe_allow_html=True)
 
 
 def extract_file_text(f):
@@ -247,15 +240,19 @@ def fail_box(r, key):
     return None
 
 
+def _timeout(mt):
+    """مهلة الانتظار بحسب حد المخرجات."""
+    return 240 if mt > llm.BIG_MAX_TOKENS else (150 if mt > llm.SMALL_MAX_TOKENS else 90)
+
+
 def ask(msgs, plat, model, fast, max_tokens=None):
     """استدعاء واحد دون إعادة تلقائية."""
     if fast:
         fp, fm = llm.fast_selection()
         mt = max_tokens or llm.fast_limit(fm)
-        timeout = 240 if mt > llm.BIG_MAX_TOKENS else (150 if mt > llm.SMALL_MAX_TOKENS else 90)
-        return llm.chat(msgs, fp, fm, 0.2, mt, timeout)
+        return llm.chat(msgs, fp, fm, 0.2, mt, _timeout(mt))
     mt = max_tokens or llm.BIG_MAX_TOKENS
-    return llm.chat(msgs, plat, model, max_tokens=mt, timeout=240 if mt > llm.BIG_MAX_TOKENS else 150)
+    return llm.chat(msgs, plat, model, max_tokens=mt, timeout=max(150, _timeout(mt)))
 
 
 # ---------- المراحل ----------
@@ -378,7 +375,7 @@ def stage2():
     ans = st.text_input("✍️ أجب لتوضيح ما تريده بالضبط:")
     if not st.button("✅ تأكيد والمتابعة") or not ans.strip():
         return
-    if any(k in ans.lower() for k in ["مفصل", "تفصيلي", "بالتفصيل", "detailed", "in detail", "elaborate"]):
+    if any(k in ans.lower() for k in DETAIL_WORDS):
         ss.detail_requested = True
     ss.original_query += f" | توضيح: {ans}"
     ss.distilled_query += f" | توضيح: {ans}"
@@ -455,11 +452,10 @@ def run_extraction(srcs, question, main_q, max_tokens=None):
     fp, fm = llm.fast_selection()
     live = [s for s in srcs["sources"] if s.get("in_context") and s.get("text")][:8]
     mt = max_tokens or llm.fast_limit(fm)
-    timeout = 240 if mt > llm.BIG_MAX_TOKENS else (150 if mt > llm.SMALL_MAX_TOKENS else 90)
 
     def one(s):
         return llm.chat(P.build_extract(question, s.get("title", ""), s["text"]),
-                        fp, fm, 0.0, mt, timeout)
+                        fp, fm, 0.0, mt, _timeout(mt))
 
     results = Q._pool(one, live, 3)
     fails = [r for r in results if not r["ok"]]
@@ -489,8 +485,8 @@ def run_extraction(srcs, question, main_q, max_tokens=None):
             bad.append(item)
             info["status"] = "الحكم لا يطابق نص المصدر حرفياً (رُفض)"
             continue
-        hit = max(Q.relevance(item["q"], main_q), Q.relevance(item["title"], main_q))
-        if need == 0 or hit / need >= 0.5:
+        fr = max(Q.match_frac(item["q"], main_q), Q.match_frac(item["title"], main_q))
+        if need == 0 or Q.match_level(fr, need) == "strong":
             main.append(item)
             info["status"] = "مقبول: يطابق سؤالك"
         else:
@@ -609,22 +605,79 @@ def view_of(res):
     return res
 
 
+def apply_fixes(body, fixes, adds=None):
+    """يستبدل النقاط التي لها تصحيح، ويُلحق «الإضافة» بعد النقطة (بوسم)، بالكود. بقية الأسطر كما هي حرفياً.
+    التصحيح الفارغ يعني حذف النقطة. إن خلا التصحيح من رقم مصدر أُلحق رقم النقطة الأصلية."""
+    adds = adds or {}
+    orig = [t for is_point, t in split_points(body) if is_point]
+    out, i, skipping, pend = [], 0, False, None
+
+    def flush():
+        nonlocal pend
+        if pend is not None and adds.get(pend):
+            out.append(f"  ➕ (إضافة المراجع: {adds[pend]})")
+        pend = None
+
+    for line in (body or "").splitlines():
+        if _POINT.match(line):
+            flush()
+            i += 1
+            skipping = i in fixes
+            if skipping:
+                fix = fixes[i]
+                if fix:
+                    if not S.cited_numbers(fix):
+                        nums = S.cited_numbers(orig[i - 1])
+                        if nums:
+                            fix += " [" + ",".join(map(str, nums)) + "]"
+                    out.append(line[:len(line) - len(line.lstrip())] + "- " + fix)
+                continue
+            out.append(line)
+            pend = i if i in adds else None
+        elif skipping and line.strip() and line[:1] in (" ", "\t"):
+            continue  # سطر مزاح يتبع نقطة استُبدلت
+        elif pend is not None and line.strip() and line[:1] in (" ", "\t"):
+            out.append(line)  # سطر مزاح يتبع نقطة ستُلحق بها إضافة
+        else:
+            flush()
+            skipping = False
+            out.append(line)
+    flush()
+    return "\n".join(out)
+
+
 def run_apply(res, question, max_tokens=None):
-    """المراجع يعيد كتابة النقاط المنبَّه عليها فقط. بطلب من المستخدم، والكود يعيد الفحص."""
+    """يطبّق تصحيحات المراجع وإضافاته بالكود دون استدعاء. وإن لم يقترح شيئاً، فاستدعاء إعادة كتابة.
+    بطلب من المستخدم، والكود يعيد الفحص."""
     ss = st.session_state
-    notes = (res.get("review") or {}).get("notes") or []
+    review = res.get("review") or {}
+    notes = review.get("notes") or []
+    n_points = sum(1 for is_point, _ in split_points(res["answer"]) if is_point)
+    fixes = {k: v for k, v in (review.get("fixes") or {}).items() if 1 <= k <= n_points}
+    adds = {k: v for k, v in (review.get("adds") or {}).items() if 1 <= k <= n_points and k not in fixes}
     keep = res.get("mode") != "free"
-    with st.spinner("✍️ المراجع يطبّق ملاحظاته على النقاط المنبَّه عليها..."):
-        r = llm.reviewer_rewrite(question, numbered_body(res["answer"]), res.get("quotes_text", ""),
-                                 res["context"], notes, keep, max_tokens)
-    if not r["ok"]:
-        res["edit_fail"] = r
-        return
+    call, applied, added, unfixed = None, [], [], []
+    if fixes or adds:
+        text = apply_fixes(res["answer"], fixes, adds)
+        applied, added = sorted(fixes), sorted(adds)
+        flagged = {n for n in map(llm.point_no, notes) if n}
+        unfixed = sorted(flagged - set(fixes) - set(adds))
+        quotes = res.get("quotes_text", "")
+    else:
+        with st.spinner("✍️ المراجع يعيد كتابة النقاط المنبَّه عليها..."):
+            r = llm.reviewer_rewrite(question, numbered_body(res["answer"]), res.get("quotes_text", ""),
+                                     res["context"], notes, keep, max_tokens)
+        if not r["ok"]:
+            res["edit_fail"] = r
+            return
+        call = r
+        text = re.sub(r"(?m)^\s*(?:[-*•]\s*)?نقطة\s*\d+\s*[:：]\s*", "- ", r["text"])
+        text, quotes = S.split_quotes(text)
     res["edit_fail"] = None
-    text = re.sub(r"(?m)^\s*(?:[-*•]\s*)?نقطة\s*\d+\s*[:：]\s*", "- ", r["text"])
-    body, quotes = S.split_quotes(text)
-    ed = dict(answer=body, quotes_text=quotes, call=r, quote_checks=[], unverified=[], bad_numbers=[],
-              quotes_missing=False, cited=S.cited_numbers(body), inline_quotes=[])
+    body = text
+    ed = dict(answer=body, quotes_text=quotes, call=call, quote_checks=[], unverified=[], bad_numbers=[],
+              quotes_missing=False, cited=S.cited_numbers(body), inline_quotes=[],
+              applied=applied, added=added, unfixed=unfixed)
     if keep:
         if quotes:
             ed["quote_checks"] = S.verify_quotes(quotes, res["sources"])
@@ -637,6 +690,25 @@ def run_apply(res, question, max_tokens=None):
         ed["bad_numbers"] = unsupported_numbers(body, res["sources"])
     res["edited"], res["show_edited"] = ed, True
     ss.main_answer = body
+
+
+def show_opinions(res, ar):
+    """أقوال يراها المراجع مختلفة (تصنيف تقريبي). تحت كل قول نصوص المصادر الحرفية. بصمت إن لم توجد."""
+    ops = (res.get("review") or {}).get("opinions") or []
+    by_n = {s["n"]: s for s in res.get("sources", []) if s.get("n")}
+    ops = [dict(o, sources=[n for n in o["sources"] if n in by_n]) for o in ops]
+    ops = [o for o in ops if o["sources"]]
+    if len(ops) < 2:
+        return
+    st.warning("🔎 **رأى المراجع اختلافاً في الأقوال** (تصنيف تقريبي منه، وليس حكماً. "
+               "النصوص تحت كل قول منقولة من المصادر).")
+    for o in ops:
+        render_answer(f"**القول {o['id']}** — {o['label']}", ar)
+        for n in o["sources"]:
+            src = by_n[n]
+            good = [c for c in res.get("quote_checks", []) if c["n"] == n and c["ok"]]
+            txt = f"«{good[0]['quote']}»" if good else "(مقتطف) " + (src.get("text") or src.get("snippet") or "")[:300]
+            render_answer(f"- **[{n}]** [{src.get('title') or src['url']}]({src['url']}): {txt}", ar)
 
 
 def render_plain(body, ar):
@@ -702,9 +774,9 @@ def render_points(res, ar):
     review = res.get("review") or {}
     by_point, general = {}, []
     for note in review.get("notes", []):
-        m = re.match(r"\W*(?:ال)?(?:نقطة|point)?\s*([0-9٠-٩]+)", note, re.I)
-        if m:
-            by_point.setdefault(int(_digits(m.group(1))), []).append(note)
+        n = llm.point_no(note)
+        if n:
+            by_point.setdefault(n, []).append(note)
         else:
             general.append(note)
     sources = {s["n"]: s for s in res["sources"] if s.get("n")}
@@ -803,10 +875,18 @@ def show_result(res, ar):
         if v.get("unverified"):
             st.warning(f"📌 {len(v['unverified'])} نقطة ليس لها نص أصلي مطابق. راجع مصدرها.")
         if v is not res:
+            ed = res["edited"]
             st.info("✍️ **عُدّلت هذه الإجابة بناءً على ملاحظات المراجع**، ولم يراجعها نموذج آخر."
+                    + (f" النقاط المعدّلة: {'، '.join(map(str, ed['applied']))}." if ed.get("applied") else "")
+                    + (f" إضافات المراجع على النقاط: {'، '.join(map(str, ed['added']))}." if ed.get("added") else "")
                     + (" (روجعت الإجابة الأصلية جزئياً لطولها.)" if (res.get("review") or {}).get("partial") else ""))
+            if ed.get("unfixed"):
+                st.warning("نقاط نبّه عليها المراجع دون تصحيح مقترح، فبقيت كما هي: "
+                           + "، ".join(map(str, ed["unfixed"])))
         else:
             show_review(res)
+        if cat in ("religious", "medical"):
+            show_opinions(res, ar)
         apply_box(res, ar)
         if res.get("raw_extract"):
             with st.expander("🔬 ردّ الاستخراج الخام لكل مصدر"):

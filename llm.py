@@ -5,6 +5,7 @@ llm.py - طبقة الاتصال بالنماذج (الخطوة 1)
 """
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Optional
 
@@ -82,9 +83,6 @@ def log_error(msg: Any) -> None:
 def get_errors(limit: int = 30) -> list[str]:
     return _err_list()[-limit:]
 
-
-def clear_errors() -> None:
-    _err_list().clear()
 
 
 # ---------- مفتاح يكتبه المستخدم للجلسة فقط (لا يُحفظ في أي مكان) ----------
@@ -330,6 +328,13 @@ def error_kind(err: Optional[str]) -> Optional[str]:
     return "other"
 
 
+def _empty_error(only_reasoning: bool, finish: Optional[str]) -> str:
+    """سبب غياب النص: انتهى الحد أثناء التفكير، أو الاستجابة فارغة."""
+    if only_reasoning or _finish_info(finish):
+        return "انتهى حد المخرجات أثناء التفكير قبل كتابة الإجابة. ارفع الحد."
+    return "استجابة فارغة."
+
+
 # ---------- Cloudflare ----------
 def _cf_token_param(model: str) -> str:
     # Granite وLlama يستعملان max_tokens. GLM وGemma يستعملان max_completion_tokens.
@@ -360,11 +365,8 @@ def _call_cloudflare(model: str, messages: list, temperature: float,
     used = (usage or {}).get("completion_tokens")
     if not finish and max_tokens and used and used >= max_tokens:
         finish = "length"
-    err = None
-    if not text:
-        err = ("انتهى حد المخرجات أثناء التفكير قبل كتابة الإجابة. ارفع الحد."
-               if (only_reasoning or _finish_info(finish)) else "استجابة فارغة.")
-    return {"text": text, "error": err, "finish": finish, "usage": usage}
+    return {"text": text, "error": None if text else _empty_error(only_reasoning, finish),
+            "finish": finish, "usage": usage}
 
 
 # ---------- Groq / OpenRouter / Google ----------
@@ -396,11 +398,8 @@ def _call_openai_compatible(platform: str, model: str, messages: list,
         return {"text": None, "error": _http_error(label, r), "finish": None, "usage": None}
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
-    err = None
-    if not text:
-        err = ("انتهى حد المخرجات أثناء التفكير قبل كتابة الإجابة. ارفع الحد."
-               if (only_reasoning or _finish_info(finish)) else "استجابة فارغة.")
-    return {"text": text, "error": err, "finish": finish, "usage": data.get("usage")}
+    return {"text": text, "error": None if text else _empty_error(only_reasoning, finish),
+            "finish": finish, "usage": data.get("usage")}
 
 
 # ---------- الدالة الموحدة ----------
@@ -492,13 +491,6 @@ def describe_image(b64: str, mime: str = "image/jpeg") -> Optional[str]:
 
 
 # ---------- النموذج السريع ----------
-def call_fast(messages: list, temperature: float = 0.2,
-              max_tokens: Optional[int] = None) -> dict[str, Any]:
-    """النموذج السريع المختار. يُرجع نفس شكل chat()."""
-    platform, model = fast_selection()
-    return chat(messages, platform, model, temperature, max_tokens or fast_limit(model), 90)
-
-
 def is_weak(answer: Optional[str], truncated: Optional[bool] = None) -> bool:
     """ضعيفة: فارغة، أو مقطوعة، أو قصيرة، أو قصيرة وفيها عبارة ضعف."""
     if not answer:
@@ -533,6 +525,29 @@ def should_use_fast(query: str, category: str, detailed: bool, has_file: bool,
 
 
 # ---------- مراجع تحذيري ----------
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_POINT_NO = re.compile(r"\W*(?:ال)?(?:نقطة|point)?\s*([0-9٠-٩]+)", re.I)
+
+
+def point_no(text: str) -> Optional[int]:
+    """رقم النقطة في أول سطر الملاحظة («نقطة 2: ...»)، وإلا None."""
+    m = _POINT_NO.match(text or "")
+    return int(m.group(1).translate(_DIGITS)) if m else None
+
+
+def parse_opinions(s: str) -> list[dict]:
+    """«قول 1 = [1،3] عنوان ؛ قول 2 = [2] عنوان». أقل من قولين صالحين = لا شيء."""
+    out = []
+    for part in re.split(r"\s*[؛;]\s*", s or ""):
+        m = re.match(r"\s*قول\s*([0-9٠-٩]+)\s*[=:：]\s*\[([^\]]*)\]\s*(.*)$", part)
+        if not m:
+            continue
+        nums = [int(x) for x in re.findall(r"\d+", m.group(2).translate(_DIGITS))]
+        if nums:
+            out.append({"id": int(m.group(1).translate(_DIGITS)), "sources": nums,
+                        "label": m.group(3).strip(" .،")})
+    return out if len(out) >= 2 else []
+
 def reviewer_warnings(question: str, answer: str, sources_text: str = "",
                       max_tokens: Optional[int] = None) -> dict[str, Any]:
     """
@@ -540,7 +555,8 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
     partial (True إن لم تُراجَع الإجابة كلها)، error.
     لا يعيد كتابة الإجابة.
     """
-    res: dict[str, Any] = {"status": "unavailable", "notes": [], "partial": False, "error": None}
+    res: dict[str, Any] = {"status": "unavailable", "notes": [], "fixes": {}, "adds": {},
+                           "opinions": [], "partial": False, "error": None}
     if not reviewer_available():
         return res
     ans = answer or ""
@@ -550,24 +566,52 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
         "أنت مراجع تحذيري. قارن الإجابة بالمصادر. أعد سطراً قصيراً لكل مشكلة، "
         "مبتدئاً برقم النقطة إن وُجد: كلام لا تسنده المصادر أو يخالفها، رقم غير "
         "موجود فيها، شرط أو استثناء سقط، خلاف بين العلماء دُمج أو أُغفل، حالة "
-        "خاصة عُممت، تعارض بين النقاط. لا تعد كتابة الإجابة. "
-        "إن لم تجد شيئاً فاكتب فقط: لا ملاحظات.\n\n"
+        "خاصة عُممت، تعارض بين النقاط. لا تعد كتابة الإجابة كلها. "
+        "وإن أمكن إصلاح النقطة المرقّمة مما في المصادر وحدها، فأضف بعد الملاحظة في السطر نفسه: "
+        "| التصحيح: نص النقطة بعد التصحيح كاملاً (جملة أو جملتان بما في المصادر فقط، "
+        "مع رقم المصدر [n] بعدها). وإن كان الإصلاح بحذف الادعاء فاكتب: | التصحيح: حذف. "
+        "وإن لم تستطع الإصلاح من المصادر فلا تكتب تصحيحاً. "
+        "وإن كان الذي سقط شرطاً أو استثناءً لا يستدعي استبدال النقطة، فاكتب بدل التصحيح: "
+        "| إضافة: جملة قصيرة بالشرط أو الاستثناء (من المصادر). "
+        "وإن وجدت في المصادر أقوالاً مختلفة في الحكم، فأضف في آخر ردّك سطراً واحداً بالصيغة: "
+        "الأقوال: قول 1 = [1،3] عنوان قصير ؛ قول 2 = [2] عنوان قصير. "
+        "ولا تكتب هذا السطر إن لم يكن هناك خلاف. "
+        "إن لم تجد ملاحظات فاكتب: لا ملاحظات.\n\n"
         f"السؤال:\n{question}\n\nالإجابة:\n{ans[:REVIEW_INPUT_CHARS]}\n\n"
         f"المصادر:\n{src[:REVIEW_INPUT_CHARS]}"
     )
     rp, rm = reviewer_selection()
     out = chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
-               max_tokens or REVIEW_MAX_TOKENS, 150)
+               max_tokens or REVIEW_MAX_TOKENS, 180)
     if not out["ok"]:
         log_error(f"[reviewer] {out['error']}")
         res.update(status="failed", error=out["error"] or "استجابة فارغة.")
         return res
     text = out["text"].strip()
-    if text.replace(".", "").strip() == "لا ملاحظات":
+    kept = []
+    for ln in text.splitlines():
+        m = re.match(r"\s*[-*•]*\s*الأقوال\s*[:：]\s*(.+)$", ln)
+        if m:  # سطر الأقوال: يُقرأ بصمت، وإن لم يلتزم بالصيغة فلا يظهر شيء
+            res["opinions"] = parse_opinions(m.group(1))
+        else:
+            kept.append(ln)
+    text = "\n".join(kept).strip()
+    if not text or text.replace(".", "").strip() == "لا ملاحظات":
         res["status"] = "ok"
         return res
-    notes = [ln.strip(" -*\t") for ln in text.splitlines() if ln.strip()][:10]
-    res.update(status="notes", notes=notes)
+    notes, fixes, adds = [], {}, {}
+    for ln in [x.strip(" -*\t") for x in text.splitlines() if x.strip()][:10]:
+        parts = re.split(r"\s*[|｜]\s*(التصحيح|إضافة)\s*[:：]\s*", ln, maxsplit=1)
+        notes.append(parts[0].strip())
+        n = point_no(parts[0])
+        if n and len(parts) == 3 and parts[2].strip():
+            body = parts[2].strip().strip("«»\"“” ")
+            if parts[1] == "إضافة":
+                if body.strip(" .") not in ("حذف", "احذف"):
+                    adds.setdefault(n, body[:300])
+            else:
+                fixes.setdefault(n, "" if body.strip(" .") in ("حذف", "احذف", "delete") else body)
+    res.update(status="notes", notes=notes, fixes=fixes, adds=adds)
     return res
 
 # ---------- المراجع يطبّق ملاحظاته (بطلب من المستخدم فقط) ----------
@@ -601,4 +645,4 @@ def reviewer_rewrite(question: str, answer: str, quotes: str, sources_text: str,
         + "ملاحظات المراجع:\n" + "\n".join(f"- {n}" for n in notes)
         + f"\n\nالمصادر:\n{(sources_text or '')[:REVIEW_INPUT_CHARS]}")
     return chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
-                max_tokens or REVIEW_MAX_TOKENS, 150)
+                max_tokens or REVIEW_MAX_TOKENS, 240)

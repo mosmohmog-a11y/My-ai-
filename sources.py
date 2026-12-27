@@ -556,6 +556,11 @@ def source_tags(s: dict, cited: set, ar: bool = True) -> list[str]:
         tags.append("ذات صلة بحسب الموقع" if ar else "related (per site)")
     if s.get("evidence"):
         tags.append(s["evidence"])
+    if s.get("tier") in ("priority", "extra") and s.get("match") in ("strong", "partial"):
+        tags.append(("مطابقة قوية" if s["match"] == "strong" else "مطابقة جزئية") if ar
+                    else ("strong match" if s["match"] == "strong" else "partial match"))
+    if s.get("note"):
+        tags.append(s["note"])
     if cited is None:  # لم تُكتب إجابة، فلا معنى لوسم الاقتباس
         return tags
     if s.get("n") in cited:
@@ -575,7 +580,7 @@ def sources_markdown(sources: list[dict], cited: set, ar: bool = True) -> str:
                      + " · ".join(source_tags(s, cited, ar)))
     if peek:
         lines.append("")
-        lines.append("**" + ("للاطلاع (لم تُقرأ ولم تدخل في الإجابة):" if ar else "To look at (not read):") + "**")
+        lines.append("**" + ("للاطلاع (لم تدخل في الإجابة):" if ar else "To look at (not in the answer):") + "**")
         for s in peek:
             lines.append(f"- [{_esc(s.get('title') or s['url'])}]({s['url']}) — "
                          + " · ".join(source_tags(s, cited, ar)))

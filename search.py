@@ -67,21 +67,61 @@ def _norm(t: str) -> str:
     return t.translate(str.maketrans("أإآىة", "اااية"))
 
 
+_PREF3 = ("بال", "وال", "فال", "كال")
+
+
+def _stem(w: str) -> str:
+    """قص محافظ: «ال» وما يتصل بها (لل، بال، وال...) ثم ضمير الهاء في الآخر فقط."""
+    if w.startswith("لل") and len(w) > 5:
+        w = w[2:]
+    elif w.startswith(_PREF3) and len(w) > 6:
+        w = w[3:]
+    elif w.startswith("ال") and len(w) > 4:
+        w = w[2:]
+    if w.endswith(("ها", "هم", "هن")) and len(w) > 5:
+        w = w[:-2]
+    elif w.endswith("ه") and len(w) >= 4:
+        w = w[:-1]
+    return w
+
+
 def _words(t: str) -> set:
     out = set()
     for w in re.findall(r"\w+", _norm(t)):
         if w in _STOP:
             continue
-        if w.startswith("ال") and len(w) > 4:
-            w = w[2:]
+        w = _stem(w)
         if len(w) > 1 and w not in _STOP:
             out.add(w)
     return out
 
 
-def relevance(title: str, question: str) -> int:
-    """عدد كلمات السؤال الموجودة في العنوان."""
-    return len(_words(title) & _words(question))
+def match_frac(title: str, question: str) -> float:
+    """نسبة كلمات السؤال الموجودة في العنوان (الكلمات بلا ترتيب)."""
+    qw = _words(question)
+    return len(_words(title) & qw) / len(qw) if qw else 0.0
+
+
+def match_level(frac: float, nq: int) -> str:
+    """قوية: كل كلمات السؤال (أو 85% منها في الأسئلة الطويلة). جزئية: ثلثها فأكثر."""
+    if frac >= 1.0 or (nq >= 6 and frac >= 0.85):
+        return "strong"
+    return "partial" if frac >= 0.34 else "none"
+
+
+def classify(title: str, text: Optional[str], question: str) -> tuple[str, float]:
+    """(المستوى، الدرجة). النص إن وُجد يتحقق من العنوان: لا ترقية، فقط تخفيض من قوية إلى جزئية."""
+    qw = _words(question)
+    if not qw:
+        return "partial", 0.5
+    tf = len(_words(title) & qw) / len(qw)
+    level = match_level(tf, len(qw))
+    if text is None:
+        return level, round(tf, 3)
+    xf = len(_words(text) & qw) / len(qw)
+    if level == "strong" and xf < 0.8:
+        level = "partial"
+    return level, round(tf * 0.7 + xf * 0.3, 3)
 
 
 def own_keywords(keywords: list[str], question: str) -> list[str]:
@@ -237,8 +277,14 @@ def _mk(r: dict, **extra: Any) -> dict[str, Any]:
     s = {"n": None, "url": str(r.get("url", "")).strip(), "title": str(r.get("title", "")).strip(),
          "snippet": str(r.get("content", "")).strip(), "text": "", "site": "", "site_key": "",
          "tier": "", "rank": 99, "kind": "page", "relation": "search", "parent": "",
-         "evidence": "", "animal": False, "group": 0, "in_context": True, "read": False, "fail": ""}
+         "evidence": "", "animal": False, "group": 0, "in_context": True, "read": False, "fail": "",
+         "match": "", "mscore": 0.0, "note": ""}
     s.update(extra)
+    return s
+
+
+def _score_title(s: dict, question: str) -> dict:
+    s["match"], s["mscore"] = classify(s["title"], None, question)
     return s
 
 
@@ -267,14 +313,14 @@ def _religious_search(q: str, ar: bool, notices: list[str], tier: str) -> list[d
         if site["tier"] != tier:
             continue
         ranked = sorted(dedupe(found.get(site["key"], [])),
-                        key=lambda r: relevance(r.get("title", ""), q), reverse=True)
+                        key=lambda r: match_frac(r.get("title", ""), q), reverse=True)
         items = ranked[:site["cap"]]
         if not items and site["tier"] == "priority":
             notices.append(f"لم يُرجع {site['name']} أي نتيجة لهذا السؤال.")
         for r in items:
             kind = "book" if (site["key"] == "shamela" and "/book/" in r["url"]) else "fatwa"
-            out.append(_mk(r, site=site["name"], site_key=site["key"], tier=site["tier"],
-                           rank=site["rank"], kind=kind))
+            out.append(_score_title(_mk(r, site=site["name"], site_key=site["key"], tier=site["tier"],
+                                        rank=site["rank"], kind=kind), q))
     return out
 
 
@@ -289,7 +335,7 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
     # الأقرب عنواناً أولاً، مع حد لكل موقع
     count: dict[str, int] = {}
     to_read: list[dict] = []
-    for s in sorted(srcs, key=lambda x: (-relevance(x["title"], question), x["rank"])):
+    for s in sorted(srcs, key=lambda x: (-x["mscore"], x["rank"])):
         if len(to_read) < limit and count.get(s["site_key"], 0) < PAGES_PER_SITE:
             count[s["site_key"]] = count.get(s["site_key"], 0) + 1
             to_read.append(s)
@@ -301,11 +347,12 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
         s["title"] = s["title"] or d["title"]
         if len(d["text"]) >= 50:
             s["text"], s["read"] = S.best_passage(d["text"], terms, 2000), True
+            s["match"], s["mscore"] = classify(s["title"], s["text"], question)
         else:
             s["in_context"], s["fail"] = False, str(d["status"])
     have = {s["url"] for s in srcs}
     # الإحالات تُقرأ فقط عند طلب توسيع البحث أو إن لم تكف الفتاوى الأصلية
-    enough = sum(1 for s in srcs if s["read"] and relevance(s["title"], question) > 0)
+    enough = sum(1 for s in srcs if s["read"] and s["match"] in ("strong", "partial"))
     read_refs = wide or enough < ENOUGH_PRIORITY
     extra: list[dict] = []
     ref_jobs = []
@@ -318,16 +365,18 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
                 if read_refs:
                     ref_jobs.append((p, lk))
                 else:
-                    extra.append(_mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
-                                     site_key=p["site_key"], tier=p["tier"], rank=p["rank"],
-                                     kind="fatwa", relation="referred", parent=p["url"],
-                                     in_context=False))
+                    extra.append(_score_title(
+                        _mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
+                            site_key=p["site_key"], tier=p["tier"], rank=p["rank"],
+                            kind="fatwa", relation="referred", parent=p["url"], in_context=False),
+                        question))
         for lk in d.get("related", [])[:S.REL_CAP]:
             if lk["url"] not in have:
                 have.add(lk["url"])
-                extra.append(_mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
-                                 site_key=p["site_key"], tier=p["tier"], rank=p["rank"], kind="fatwa",
-                                 relation="related", parent=p["url"], in_context=False))
+                extra.append(_score_title(
+                    _mk({"url": lk["url"], "title": lk["label"]}, site=p["site"],
+                        site_key=p["site_key"], tier=p["tier"], rank=p["rank"], kind="fatwa",
+                        relation="related", parent=p["url"], in_context=False), question))
     rdocs = _pool(lambda j: S.fetch_doc(j[1]["url"], 4000), ref_jobs, 4)
     for (p, lk), d in zip(ref_jobs, rdocs):
         s = _mk({"url": lk["url"], "title": lk["label"] or d["title"]}, site=p["site"],
@@ -336,36 +385,76 @@ def _read_religious(srcs: list[dict], terms: list[str], question: str, detailed:
         if len(d["text"]) >= 50:
             s["text"], s["read"] = S.best_passage(d["text"], terms, 1500), True
             s["title"] = d["title"] or s["title"]
+            s["match"], s["mscore"] = classify(s["title"], s["text"], question)
         else:
             s["in_context"], s["fail"] = False, str(d["status"])
         extra.append(s)
     return srcs + extra
 
 
+def _swap_in(allsrc: list[dict], extra_found: list[dict], terms: list[str], question: str,
+             notices: list[str], debug: list[str]) -> None:
+    """يستبدل حتى صفحتين من أضعف صفحات المواقع الأساسية بأقوى مرشحين من الإضافية (إن كانا أقرب فعلاً).
+    لا حذف صامت: المستبدَلة تبقى في «للاطلاع» بوسم واضح."""
+    cands = sorted([s for s in extra_found if s["match"] in ("strong", "partial")],
+                   key=lambda s: (-s["mscore"], s["rank"]))[:2]
+    if not cands:
+        return
+    docs = _pool(lambda s: S.fetch_doc(s["url"], 5000), cands, 2)
+    read: list[dict] = []
+    for s, d in zip(cands, docs):
+        debug.append(f"{s['site']} (مرشح للاستبدال): {d['status']}")
+        s["title"] = s["title"] or d["title"]
+        if len(d["text"]) >= 50:
+            s["text"], s["read"] = S.best_passage(d["text"], terms, 2000), True
+            s["match"], s["mscore"] = classify(s["title"], s["text"], question)
+            read.append(s)
+        else:
+            s["in_context"], s["fail"] = False, str(d["status"])
+            allsrc.append(s)
+    weak = sorted([s for s in allsrc if s["tier"] == "priority" and s["read"] and s["in_context"]],
+                  key=lambda s: (s["mscore"], -s["rank"]))
+    replaced = 0
+    for c in sorted(read, key=lambda s: -s["mscore"]):
+        if weak and c["mscore"] > weak[0]["mscore"]:
+            w = weak.pop(0)
+            w["in_context"], w["note"] = False, "استُبدلت بمصدر أقرب لسؤالك"
+            replaced += 1
+        else:
+            c["in_context"], c["note"] = False, "قُرئت ولم تكن أقرب من مصادر المواقع الأساسية"
+        allsrc.append(c)
+    if replaced:
+        notices.append(f"استُبدل {replaced} من أضعف مصادر المواقع الأساسية بمصادر أقرب لسؤالك "
+                       "من المواقع الإضافية.")
+
+
 def _religious_branch(question: str, terms: list[str], ar: bool, detailed: bool, expand: bool,
                       wide: bool, notices: list[str], debug: list[str],
                       timings: dict) -> list[dict]:
-    """الأساسية أولاً؛ والإضافية عند عدم الكفاية أو عند طلب توسيع البحث."""
+    """الأساسية بالترتيب أولاً. الإضافية تُبحث عناوينها دائماً:
+    إن لم توجد مطابقة قوية في الأساسية (أو طُلب التوسيع) تُقرأ كاملة، وإلا تُستبدل بها أضعف صفحتين."""
+    t = time.time()
+    prio_found = _religious_search(question, ar, notices, "priority")
+    extra_found = _religious_search(question, ar, notices, "extra")
+    timings["search"] = round(time.time() - t, 1)
+    t = time.time()
     allsrc: list[dict] = []
-    for tier in ("priority", "extra"):
-        if tier == "extra" and not wide:
-            enough = sum(1 for s in allsrc if s["read"] and relevance(s["title"], question) > 0)
-            if enough >= ENOUGH_PRIORITY:
-                notices.append("اكتُفي بالمواقع الأساسية، ولم يُبحث في المواقع الإضافية.")
-                break
-        t = time.time()
-        found = _religious_search(question, ar, notices, tier)
-        have = {s["url"] for s in allsrc}
-        found = [s for s in found if s["url"] not in have]
-        timings["search"] = round(timings.get("search", 0) + time.time() - t, 1)
-        if found:
-            t = time.time()
-            allsrc += _read_religious(found, terms, question, detailed,
-                                      expand and tier == "priority", wide, debug)
-            timings["read"] = round(timings.get("read", 0) + time.time() - t, 1)
+    if prio_found:
+        allsrc = _read_religious(prio_found, terms, question, detailed, expand, wide, debug)
+    strong = [s for s in allsrc if s["tier"] == "priority" and s["read"] and s["in_context"]
+              and s["match"] == "strong"]
+    have = {s["url"] for s in allsrc}
+    extra_found = [s for s in extra_found if s["url"] not in have]
+    if extra_found:
+        if wide or not strong:
+            if not wide:
+                notices.append("لم توجد مطابقة قوية في المواقع الأساسية، فقُرئت المواقع الإضافية.")
+            allsrc += _read_religious(extra_found, terms, question, detailed, False, wide, debug)
+        else:
+            _swap_in(allsrc, extra_found, terms, question, notices, debug)
+    timings["read"] = round(time.time() - t, 1)
     order = {id(s): i for i, s in enumerate(allsrc)}
-    allsrc.sort(key=lambda s: (s["rank"], _REL_ORDER.get(s["relation"], 0),
-                               -relevance(s["title"], question), order[id(s)]))
+    allsrc.sort(key=lambda s: (s["rank"], _REL_ORDER.get(s["relation"], 0), -s["mscore"], order[id(s)]))
     return allsrc
 
 
@@ -542,11 +631,3 @@ def direct_source(url: str, terms: Optional[list[str]] = None) -> dict[str, Any]
     ctx = _finalize([s], False, notices)
     return {"category": "general", "sources": [s], "context": ctx, "notices": notices,
             "debug": [d["status"]]}
-
-
-def quick_search(query: str, n: int = 3, ar: bool = False) -> str:
-    """سياق قصير للمرحلة الأولى (تحليل الوكيل)."""
-    res = ddgs(query, n, ar) or scoutlet(query, ["general", "news", "science"])
-    return "".join(f"Source {i}:\nTitle: {r.get('title', '')}\nURL: {r.get('url', '')}\n"
-                   f"Snippet: {str(r.get('content', ''))[:400]}\n\n"
-                   for i, r in enumerate(dedupe(res)[:n], 1))
