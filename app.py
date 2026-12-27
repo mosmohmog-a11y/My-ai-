@@ -121,12 +121,57 @@ def pick_model(role, title, start_platform, start_model):
         model = st.text_input("اكتب اسم النموذج:", value=default, key=f"text_{role}_{plat}").strip()
     model = model or default
     saved[(role, plat)] = model
+    if llm.is_thinking_model(model):
+        st.caption("⚠️ هذا النموذج يبدو من النوع الذي يفكّر (من اسمه): يستهلك حصة أكبر، "
+                   "وقد ينتهي حد المخرجات قبل أن يكتب إجابة.")
     return plat, model
+
+
+# ---------- أوضاع الإجابة (للديني والطبي) ----------
+MODE_LABELS = {"prev": "السابق (قواعد صارمة)", "free": "حر (قواعد العام)",
+               "extract": "استخراج حرفي (تجريبي)"}
+
+
+def modes_for(cat):
+    """الأوضاع المتاحة: «حر» يظهر فقط عند تفعيل فرض السريع."""
+    free = ["free"] if st.session_state.get("force_fast") else []
+    if cat == "religious":
+        return ["prev", "extract"] + free
+    if cat == "medical":
+        return ["prev"] + free
+    return []
+
+
+def current_mode(cat):
+    saved = st.session_state.get("modes", {}).get(cat, "prev")
+    return saved if saved in modes_for(cat) else "prev"
+
+
+def mode_selectors():
+    saved = st.session_state.setdefault("modes", {})
+    st.markdown("**🎚️ وضع الإجابة**")
+    for cat, title in (("religious", "الأسئلة الدينية"), ("medical", "الأسئلة الطبية")):
+        ids = modes_for(cat)
+        cur = current_mode(cat)
+        saved[cat] = st.selectbox(f"{title}:", ids, index=ids.index(cur),
+                                  format_func=lambda m: MODE_LABELS[m], key=f"mode_{cat}_{len(ids)}")
+    if not st.session_state.get("force_fast"):
+        st.caption("خيار «حر» يظهر عند تفعيل «فرض النموذج السريع».")
+
+
+def groq_key_box():
+    """مفتاح Groq يُكتب للجلسة فقط إن لم يكن في الأسرار."""
+    if llm.secret_key_present("GROQ_API_KEY"):
+        return
+    st.markdown("**🔑 مفتاح Groq (للجلسة فقط)**")
+    llm.set_session_key("groq", st.text_input("الصق مفتاح Groq هنا:", type="password", key="groq_session_key"))
+    st.caption("يبقى في ذاكرة هذه الجلسة فقط ويضيع عند إعادة تحميل الصفحة. لا تشاركه مع أحد.")
 
 
 def settings():
     """يُرجع (منصة الكبير، نموذجه، مراجعة العام؟)، ويحفظ اختيار السريع."""
     with st.expander("⚙️ الإعدادات (المنصة والنموذج)"):
+        groq_key_box()
         first = llm.available_platforms()[0]
         plat, model = pick_model("big", "🧠 النموذج الكبير", first, llm.default_model_for(first))
         fp, fm = llm.fast_selection()
@@ -140,6 +185,7 @@ def settings():
                                      key="review_general")
         if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast"):
             st.warning("النموذج السريع قد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
+        mode_selectors()
         st.caption("قراءة الصور تبقى على Cloudflare.")
         for c in ("religious", "medical"):
             for p in dict.fromkeys((plat, fp, rp)):
@@ -237,6 +283,8 @@ def run_agent(plat, model, max_tokens):
     for k in ("keywords_en", "keywords_ar"):
         v = data.get(k)
         data[k] = [str(x) for x in v] if isinstance(v, list) else []
+    # الكلمات العربية من ألفاظ المستخدم فقط (يُسقط ما أضافه النموذج من عنده)
+    data["keywords_ar"] = Q.own_keywords(data["keywords_ar"], eff)
     ss.agent_analysis = data
     if Q.detect_category(data.get("intent", ""), q) == "religious":
         ss.distilled_query = q or " ".join(data["keywords_ar"]) or "file analysis"
@@ -249,6 +297,18 @@ def run_agent(plat, model, max_tokens):
         ss.clarification_question, ss.stage = clar, 2
     else:
         ss.stage = 3
+    st.rerun()
+
+
+def skip_agent():
+    """عند فشل تحليل الوكيل: البحث مباشرة بنص السؤال، لتبقى المصادر ظاهرة حتى لو نفدت الحصة."""
+    ss = st.session_state
+    job = ss.agent_job
+    q = (job.get("q") or "").strip() or job["eff"][:200]
+    ss.agent_analysis, ss.agent_fail = {}, None
+    ss.distilled_query = q
+    ss.query_ar = q if Q.detect_category("", q) == "religious" else ""
+    ss.stage = 3
     st.rerun()
 
 
@@ -273,6 +333,8 @@ def stage1(plat, model):
             mt = fail_box(ss.agent_fail, "agent")
             if mt:
                 run_agent(plat, model, mt)
+            if st.button("🔎 تخطَّ التحليل وابحث مباشرة", key="skip_agent"):
+                skip_agent()
         return
     if not allow_train:
         st.warning("لم يُرسل السؤال. غيّر المنصة أو أكّد الإذن.")
@@ -361,8 +423,8 @@ def run_review(res, question, max_tokens=None):
         res["review"] = llm.reviewer_warnings(question, body, res["context"], max_tokens)
 
 
-def build_result(r, srcs, cat, review_general, question, used_fast):
-    """يفصل الاقتباسات ويفحصها، ويشغّل المراجع."""
+def build_result(r, srcs, cat, review_general, question, used_fast, mode="prev"):
+    """يفصل الاقتباسات ويفحصها، ويشغّل المراجع. في الوضع الحر لا قسم اقتباسات."""
     body, quotes = S.split_quotes(r["text"])
     sources = srcs["sources"]
     res = dict(answer=body, category=cat, sources=sources, notices=srcs["notices"],
@@ -370,12 +432,12 @@ def build_result(r, srcs, cat, review_general, question, used_fast):
                call=r, platform=r["platform"], model=r["model"], truncated=r["truncated"],
                finish=r["finish_reason"], usage=r["usage"], used_fast=used_fast, quote_checks=[],
                quotes_missing=False, bad_numbers=[], unverified=[], review=None,
-               cited=S.cited_numbers(body))
-    if cat in ("religious", "medical"):
+               cited=S.cited_numbers(body), mode=mode, raw_extract=r.get("raw") or [])
+    if cat in ("religious", "medical") and mode != "free":
         if quotes:
             res["quote_checks"] = S.verify_quotes(quotes, sources)
             res["unverified"] = S.unverified_points(body, res["quote_checks"])
-        else:
+        elif mode != "extract":
             res["quotes_missing"] = True
     if cat == "medical":
         res["bad_numbers"] = unsupported_numbers(body, sources)
@@ -406,21 +468,31 @@ def run_extraction(srcs, question, main_q, max_tokens=None):
     if not any(r["ok"] for r in results):
         return fails[0]
     need = len(Q._words(main_q))
-    main, near, bad = [], [], []
+    main, near, bad, raw = [], [], [], []
     for s, r in zip(live, results):
+        info = dict(n=s["n"], title=s.get("title", ""), text=r.get("text") or "", status="")
+        raw.append(info)
         if not r["ok"]:
+            info["status"] = f"فشل الطلب: {r.get('error')}"
             continue
         e = S.parse_extract(r["text"])
         if not e["ruling"]:
+            info["status"] = "لا حكم في الرد (لم يلتزم بالصيغة، أو كتب «لا يوجد»)"
             continue
         item = dict(n=s["n"], title=s.get("title", ""), q=e["question"] or s.get("title", ""),
                     ruling=e["ruling"],
                     cond=e["condition"] if S.in_text(e["condition"], s["text"]) else "")
         if not S.in_text(e["ruling"], s["text"]):
             bad.append(item)
+            info["status"] = "الحكم لا يطابق نص المصدر حرفياً (رُفض)"
             continue
         hit = max(Q.relevance(item["q"], main_q), Q.relevance(item["title"], main_q))
-        (main if (need == 0 or hit / need >= 0.5) else near).append(item)
+        if need == 0 or hit / need >= 0.5:
+            main.append(item)
+            info["status"] = "مقبول: يطابق سؤالك"
+        else:
+            near.append(item)
+            info["status"] = "مقبول: سؤال قريب لا يطابق سؤالك تماماً"
 
     def point(it, show_q=False):
         t = f"- «{it['ruling']}»"
@@ -442,7 +514,7 @@ def run_extraction(srcs, question, main_q, max_tokens=None):
     else:
         lines += ["## الاقتباسات المؤيدة"] + [f"[{i['n']}] «{i['ruling']}»" for i in main + near + bad]
     out = dict(base)
-    out.update(ok=True, text="\n".join(lines), error=None, error_kind=None,
+    out.update(ok=True, text="\n".join(lines), error=None, error_kind=None, raw=raw,
                truncated=True if any(r["truncated"] is True for r in results) else base["truncated"],
                elapsed=max((r.get("elapsed") or 0) for r in results))
     return out
@@ -472,16 +544,23 @@ def generate(data, cat, ar, plat, model, review_general):
         ss.result = dict(answer="", category=cat, sources=srcs["sources"], notices=srcs["notices"],
                          debug=srcs["debug"], context="", failures=srcs.get("failures", []), empty=True)
         return
-    msgs = P.build_report(cat, ar, ss.original_query, srcs["context"], ss.detail_requested, focus=data)
     strict = cat in ("religious", "medical")
+    mode = (run.get("mode") or current_mode(cat)) if strict else "prev"
+    if mode not in modes_for(cat):
+        mode = "prev"
+    # «حر»: قواعد العام نفسها (جملة لكل معلومة، 🧠 لغير المسند)
+    msgs = P.build_report("general" if mode == "free" else cat, ar, ss.original_query,
+                          srcs["context"], ss.detail_requested, focus=data)
     forced = bool(ss.get("force_fast"))
     can_fast = llm.fast_available()
     fast = run.get("fast")
-    if fast is None:  # الديني والطبي: السريع يستخلص، وGemma يراجع
+    if fast is None:  # الديني والطبي: السريع يكتب، وGemma يراجع
         fast = can_fast and (strict or llm.should_use_fast(
             ss.original_query, cat, ss.detail_requested, ss.has_uploaded_file, plat, forced))
+    if mode == "extract" and not fast:  # الاستخراج للنموذج السريع فقط
+        mode = "prev"
     with st.spinner("📝 جاري صياغة الإجابة..."):
-        if cat == "religious" and fast and srcs["context"]:
+        if mode == "extract" and srcs["context"]:
             r = run_extraction(srcs, ss.distilled_query, Q.main_question(ss.distilled_query),
                                run.get("max_tokens"))
         else:
@@ -494,16 +573,27 @@ def generate(data, cat, ar, plat, model, review_general):
     if not r["ok"]:
         ss.result = dict(failed=True, call=r, used_fast=fast, category=cat, sources=srcs["sources"],
                          notices=srcs["notices"], debug=srcs["debug"], context=srcs["context"],
-                         failures=srcs.get("failures", []), answer="")
+                         failures=srcs.get("failures", []), answer="", mode=mode)
         return
-    ss.result = build_result(r, srcs, cat, review_general, ss.original_query, fast)
+    ss.result = build_result(r, srcs, cat, review_general, ss.original_query, fast, mode)
     ss.main_answer = ss.result["answer"]
 
 
-def rerun_with(fast, max_tokens=None):
+def rerun_with(fast, max_tokens=None, mode=None):
+    """إعادة الإجابة على المصادر نفسها (دون بحث جديد)."""
     ss = st.session_state
-    ss.run, ss.result = {"fast": fast, "max_tokens": max_tokens}, {}
+    ss.run, ss.result = {"fast": fast, "max_tokens": max_tokens, "mode": mode}, {}
     st.rerun()
+
+
+def mode_buttons(res, cat):
+    """أزرار الانتقال إلى وضع آخر بعد الإجابة، على المصادر نفسها."""
+    if cat not in ("religious", "medical"):
+        return
+    for m in modes_for(cat):
+        if m != res.get("mode"):
+            if st.button(f"🔁 أعد الإجابة بوضع «{MODE_LABELS[m]}»", key=f"mode_btn_{m}"):
+                rerun_with(None, None, m)
 
 
 def show_review(res):
@@ -573,9 +663,12 @@ def show_result(res, ar):
     if res.get("failed"):
         mt = fail_box(res["call"], "report")
         if mt:
-            rerun_with(res["used_fast"], mt)
+            rerun_with(res["used_fast"], mt, res.get("mode"))
         if res["used_fast"] and st.button("🧠 أجب بالنموذج الكبير", key="big_after_fail"):
-            rerun_with(False)
+            rerun_with(False, None, res.get("mode"))
+        mode_buttons(res, cat)
+        if res.get("sources"):
+            st.info("📚 المصادر التي جُمعت معروضة أدناه، لكن لم تُكتب منها إجابة.")
     elif res.get("empty"):
         st.warning(P.none_found(cat, ar))
     else:
@@ -583,12 +676,16 @@ def show_result(res, ar):
             st.info(P.none_found(cat, ar))
         st.success("✅ **النتيجة:**")
         who = f"{res['platform']} / {res['model']}" + (" (النموذج السريع)" if res.get("used_fast") else "")
-        st.caption(f"أجاب: {who} · {res['call'].get('elapsed')} ث")
+        st.caption(f"أجاب: {who} · {res['call'].get('elapsed')} ث"
+                   + (f" · الوضع: {MODE_LABELS.get(res.get('mode'), '')}" if cat in ("religious", "medical") else ""))
+        if res.get("mode") == "free":
+            st.warning("⚠️ **وضع حر:** كُتبت الإجابة بقواعد الأسئلة العامة، وقد يتضمن بعضها كلاماً من معرفة "
+                       "النموذج (يبدأ بالرمز 🧠). لا يوجد فحص آلي للاقتباسات في هذا الوضع.")
         if res.get("truncated") is True:
             st.error("⚠️ **إجابة غير مكتملة**: قُطعت عند حد المخرجات، وقد ينقصها شرط أو تحذير.")
             tech_details(res["call"])
             if st.button("⬆️ أعد المحاولة بحد أكبر", key="report_more"):
-                rerun_with(res["used_fast"], llm.RETRY_MAX_TOKENS)
+                rerun_with(res["used_fast"], llm.RETRY_MAX_TOKENS, res.get("mode"))
         elif res.get("truncated") is None:
             st.caption("تعذّر التأكد من اكتمال الإجابة (المنصة لم تُرجع سبب الانتهاء).")
         if res.get("bad_numbers"):
@@ -611,8 +708,15 @@ def show_result(res, ar):
         if res.get("unverified"):
             st.warning(f"📌 {len(res['unverified'])} نقطة ليس لها نص أصلي مطابق. راجع مصدرها.")
         show_review(res)
+        if res.get("raw_extract"):
+            with st.expander("🔬 ردّ الاستخراج الخام لكل مصدر"):
+                for x in res["raw_extract"]:
+                    st.markdown(f"**[{x['n']}] {x['title']}** — {x['status']}")
+                    if x.get("text"):
+                        st.text(x["text"])
         if res.get("used_fast") and st.button("🧠 أجب بالنموذج الكبير", key="big_answer"):
-            rerun_with(False)
+            rerun_with(False, None, res.get("mode"))
+        mode_buttons(res, cat)
         note = P.disclaimer(cat, ar)
         if note:
             st.caption(note)
@@ -624,7 +728,7 @@ def show_result(res, ar):
     srcs = res.get("sources") or []
     if srcs:
         st.markdown("#### 📚 " + ("المصادر" if ar else "Sources"))
-        cited = set(res.get("cited") or [])
+        cited = None if res.get("failed") else set(res.get("cited") or [])
         render_answer(S.sources_markdown(srcs, cited, ar), ar)
         with st.expander("🔍 تفاصيل المصادر"):
             for s in srcs:
@@ -749,7 +853,7 @@ def stage3(plat, model, review_general):
         if errs:
             st.markdown("**سجل الأخطاء (آخر 15):**")
             st.text("\n".join(errs))
-    if ss.detail_requested and ss.main_answer:
+    if ss.main_answer:
         followup(ar, cat, plat, model)
     st.divider()
     if st.button("🔙 بدء بحث جديد"):

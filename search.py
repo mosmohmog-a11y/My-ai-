@@ -84,6 +84,13 @@ def relevance(title: str, question: str) -> int:
     return len(_words(title) & _words(question))
 
 
+def own_keywords(keywords: list[str], question: str) -> list[str]:
+    """يُبقي الكلمات المفتاحية التي كل ألفاظها وردت في نص المستخدم نفسه.
+    يُسقط ما أضافه النموذج من عنده (مرادفات أو مواضيع قريبة)."""
+    have = _words(question)
+    return [k for k in (keywords or []) if _words(k) <= have]
+
+
 def main_question(q: str) -> str:
     """نص السؤال دون لاحقة التوضيح (| توضيح: ...) حتى لا تُفسد البحث."""
     return (q or "").split("|")[0].strip() or (q or "").strip()
@@ -480,7 +487,7 @@ def search(query: str, keywords: Optional[list[str]] = None, intent: str = "", a
     question = main_question(query_ar or query)
     # للسؤال العربي الديني: كلمات عربية فقط (الترجمة تحرف المعنى)
     if cat == "religious" and _AR.search(question):
-        keywords = [k for k in keywords if _AR.search(k)]
+        keywords = own_keywords([k for k in keywords if _AR.search(k)], query_ar or query)
     terms = _terms(query_ar or query, keywords)
     if cat == "religious":
         srcs = _religious_branch(question, terms, ar, detailed, expand, wide,

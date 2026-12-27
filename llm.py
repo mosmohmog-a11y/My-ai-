@@ -87,6 +87,31 @@ def clear_errors() -> None:
     _err_list().clear()
 
 
+# ---------- مفتاح يكتبه المستخدم للجلسة فقط (لا يُحفظ في أي مكان) ----------
+def session_key(name: str) -> str:
+    try:
+        return str(st.session_state.get("_session_keys", {}).get(name, "") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def set_session_key(name: str, value: str) -> None:
+    keys = st.session_state.setdefault("_session_keys", {})
+    value = (value or "").strip()
+    if value:
+        keys[name] = value
+    else:
+        keys.pop(name, None)
+
+
+def secret_key_present(env_name: str) -> bool:
+    """هل المفتاح موجود في أسرار Streamlit (لا في الجلسة)؟"""
+    try:
+        return bool(str(st.secrets.get(env_name, "") or ""))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # ---------- الأسرار والمنصات ----------
 def _secrets() -> dict[str, str]:
     try:
@@ -97,7 +122,7 @@ def _secrets() -> dict[str, str]:
     return {
         "cloudflare_id": g("CLOUDFLARE_ACCOUNT_ID"),
         "cloudflare_token": g("CLOUDFLARE_API_TOKEN"),
-        "groq_key": g("GROQ_API_KEY"),
+        "groq_key": g("GROQ_API_KEY") or session_key("groq"),
         "openrouter_key": g("OPENROUTER_API_KEY"),
         "google_key": g("GOOGLE_API_KEY"),
         "cloudflare_model": g("CLOUDFLARE_MODEL"),
@@ -213,6 +238,15 @@ def list_models(platform: str, free_only: bool = False) -> list[str]:
     if platform == "openrouter" and free_only:
         return [i for i in ids if i.endswith(":free")]
     return list(ids)
+
+
+_THINKING_HINTS = ("glm", "qwen", "qwq", "deepseek-r1", "r1-distill", "gpt-oss", "thinking", "reason")
+
+
+def is_thinking_model(model: str) -> bool:
+    """تقدير من الاسم فقط: هل من الأرجح أن النموذج «يفكّر» قبل الكتابة؟"""
+    low = (model or "").lower()
+    return any(h in low for h in _THINKING_HINTS)
 
 
 def training_data_warning(platform: str, category: str) -> Optional[str]:

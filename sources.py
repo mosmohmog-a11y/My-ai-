@@ -461,9 +461,15 @@ def split_quotes(answer: str) -> tuple[str, str]:
     return answer[:m.start()].rstrip(), answer[m.end():].strip()
 
 
+def squash(s: str) -> str:
+    """توحيد الحروف ثم إسقاط علامات الترقيم وتوحيد المسافات. الكلمات نفسها لا تتغير."""
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", " ", norm_ar(s or ""))).strip()
+
+
 def verify_quotes(quotes_text: str, sources: list[dict]) -> list[dict]:
-    """لكل سطر [n] «اقتباس»: هل النص موجود حرفياً في نص المصدر؟ (بعد توحيد الحروف)."""
-    by_n = {s["n"]: norm_ar(re.sub(r"\s+", " ", (s.get("text") or "") + " " + (s.get("snippet") or "")))
+    """لكل سطر [n] «اقتباس»: هل النص موجود حرفياً في نص المصدر؟
+    (بعد توحيد الحروف وإسقاط الترقيم والمسافات فقط)."""
+    by_n = {s["n"]: squash((s.get("text") or "") + " " + (s.get("snippet") or ""))
             for s in sources}
     out = []
     for line in (quotes_text or "").splitlines():
@@ -471,7 +477,7 @@ def verify_quotes(quotes_text: str, sources: list[dict]) -> list[dict]:
         if not m:
             continue
         n, q = int(m.group(1)), re.sub(r"\s+", " ", m.group(2)).strip()
-        q_core = norm_ar(q.strip(" .…"))
+        q_core = squash(q)
         ok = bool(q_core) and n in by_n and q_core in by_n[n]
         out.append({"n": n, "quote": q, "ok": ok, "known": n in by_n})
     return out
@@ -494,9 +500,9 @@ def parse_extract(text: str) -> dict:
 
 
 def in_text(piece: str, text: str) -> bool:
-    """هل القطعة موجودة حرفياً في النص (بعد توحيد الحروف والمسافات)؟"""
-    p = norm_ar(re.sub(r"\s+", " ", piece or "")).strip(" .…")
-    return bool(p) and p in norm_ar(re.sub(r"\s+", " ", text or ""))
+    """هل القطعة موجودة حرفياً في النص (بعد توحيد الحروف وإسقاط الترقيم والمسافات)؟"""
+    p = squash(piece)
+    return bool(p) and p in squash(text)
 
 
 def unverified_points(body: str, checks: list[dict]) -> list[str]:
@@ -532,6 +538,8 @@ def source_tags(s: dict, cited: set, ar: bool = True) -> list[str]:
         tags.append("ذات صلة بحسب الموقع" if ar else "related (per site)")
     if s.get("evidence"):
         tags.append(s["evidence"])
+    if cited is None:  # لم تُكتب إجابة، فلا معنى لوسم الاقتباس
+        return tags
     if s.get("n") in cited:
         tags.append("✓ اقتُبس منه" if ar else "✓ cited")
     elif s.get("in_context", True):
