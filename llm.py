@@ -569,3 +569,36 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
     notes = [ln.strip(" -*\t") for ln in text.splitlines() if ln.strip()][:10]
     res.update(status="notes", notes=notes)
     return res
+
+# ---------- المراجع يطبّق ملاحظاته (بطلب من المستخدم فقط) ----------
+_REWRITE_MAX_CHARS = 12000
+
+
+def reviewer_rewrite(question: str, answer: str, quotes: str, sources_text: str, notes: list[str],
+                     keep_quotes: bool = True, max_tokens: Optional[int] = None) -> dict[str, Any]:
+    """يعيد كتابة النقاط المنبَّه عليها فقط. يُرجع نفس شكل chat(). لا يُستدعى تلقائياً."""
+    rp, rm = reviewer_selection()
+    if len(answer) + len(quotes) > _REWRITE_MAX_CHARS:
+        return {"ok": False, "text": None, "platform": rp, "model": rm, "error_kind": "other",
+                "error": "الإجابة أطول من أن تُعاد كتابتها دفعة واحدة.", "finish_reason": None,
+                "truncated": None, "usage": None, "max_tokens": max_tokens, "elapsed": 0.0}
+    quotes_rule = (
+        "أبقِ قسم «## الاقتباسات المؤيدة» في آخر الإجابة، وحدّثه ليوافق النقاط بعد التصحيح، "
+        "بسطر لكل نقطة: [n] «نص حرفي من المصدر»." if keep_quotes else
+        "لا تضف قسماً للاقتباسات، ولا تضع عبارة بين « » إلا إن كانت منسوخة حرفياً من المصدر.")
+    prompt = (
+        "أنت مصحّح للإجابة، ولست كاتباً جديداً. أمامك سؤال المستخدم، وإجابة نقاطها مرقّمة «نقطة n:»، "
+        "وملاحظات مراجع على بعض النقاط، ونصوص المصادر.\n"
+        "المطلوب: أعد كتابة الإجابة كاملة بعد تصحيح النقاط المنبَّه عليها فقط.\n"
+        "1. النقاط التي لم تذكرها الملاحظات تبقى كما هي حرفياً، بما فيها أرقام المصادر [n] وعناوين الأقسام.\n"
+        "2. صحّح النقطة المنبَّه عليها من نصوص المصادر فقط، ولا تضف معلومة من خارجها.\n"
+        "3. إن تعذّر إصلاحها من المصادر فاحذف الادعاء، أو اكتب: لم يرد في المصادر المرفقة.\n"
+        "4. لا تكتب «نقطة n:» في الناتج. ابدأ كل نقطة بـ «- » وأبقِ عناوين ### كما هي، ورقم المصدر [n] بعد كل نقطة.\n"
+        f"5. {quotes_rule}\n"
+        "6. لا مقدمة ولا خاتمة ولا شرح لما غيّرته.\n\n"
+        f"السؤال:\n{question}\n\nالإجابة:\n{answer}\n\n"
+        + (f"قسم الاقتباسات الحالي:\n{quotes}\n\n" if keep_quotes and quotes else "")
+        + "ملاحظات المراجع:\n" + "\n".join(f"- {n}" for n in notes)
+        + f"\n\nالمصادر:\n{(sources_text or '')[:REVIEW_INPUT_CHARS]}")
+    return chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
+                max_tokens or REVIEW_MAX_TOKENS, 150)

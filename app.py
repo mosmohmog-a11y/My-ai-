@@ -432,7 +432,10 @@ def build_result(r, srcs, cat, review_general, question, used_fast, mode="prev")
                call=r, platform=r["platform"], model=r["model"], truncated=r["truncated"],
                finish=r["finish_reason"], usage=r["usage"], used_fast=used_fast, quote_checks=[],
                quotes_missing=False, bad_numbers=[], unverified=[], review=None,
-               cited=S.cited_numbers(body), mode=mode, raw_extract=r.get("raw") or [])
+               cited=S.cited_numbers(body), mode=mode, raw_extract=r.get("raw") or [],
+               quotes_text=quotes, inline_quotes=[], edited=None, show_edited=False, edit_fail=None)
+    if cat in ("religious", "medical") and mode == "free":
+        res["inline_quotes"] = S.check_inline_quotes(body, sources)
     if cat in ("religious", "medical") and mode != "free":
         if quotes:
             res["quote_checks"] = S.verify_quotes(quotes, sources)
@@ -596,6 +599,86 @@ def mode_buttons(res, cat):
                 rerun_with(None, None, m)
 
 
+def view_of(res):
+    """ما يُعرض الآن: الإجابة الأصلية، أو المعدّلة إن طُبّقت ملاحظات المراجع واختير عرضها."""
+    ed = res.get("edited")
+    if ed and res.get("show_edited"):
+        return dict(res, answer=ed["answer"], quote_checks=ed["quote_checks"], unverified=ed["unverified"],
+                    bad_numbers=ed["bad_numbers"], quotes_missing=ed["quotes_missing"], cited=ed["cited"],
+                    inline_quotes=ed["inline_quotes"], review=None)
+    return res
+
+
+def run_apply(res, question, max_tokens=None):
+    """المراجع يعيد كتابة النقاط المنبَّه عليها فقط. بطلب من المستخدم، والكود يعيد الفحص."""
+    ss = st.session_state
+    notes = (res.get("review") or {}).get("notes") or []
+    keep = res.get("mode") != "free"
+    with st.spinner("✍️ المراجع يطبّق ملاحظاته على النقاط المنبَّه عليها..."):
+        r = llm.reviewer_rewrite(question, numbered_body(res["answer"]), res.get("quotes_text", ""),
+                                 res["context"], notes, keep, max_tokens)
+    if not r["ok"]:
+        res["edit_fail"] = r
+        return
+    res["edit_fail"] = None
+    text = re.sub(r"(?m)^\s*(?:[-*•]\s*)?نقطة\s*\d+\s*[:：]\s*", "- ", r["text"])
+    body, quotes = S.split_quotes(text)
+    ed = dict(answer=body, quotes_text=quotes, call=r, quote_checks=[], unverified=[], bad_numbers=[],
+              quotes_missing=False, cited=S.cited_numbers(body), inline_quotes=[])
+    if keep:
+        if quotes:
+            ed["quote_checks"] = S.verify_quotes(quotes, res["sources"])
+            ed["unverified"] = S.unverified_points(body, ed["quote_checks"])
+        else:
+            ed["quotes_missing"] = True
+    else:
+        ed["inline_quotes"] = S.check_inline_quotes(body, res["sources"])
+    if res["category"] == "medical":
+        ed["bad_numbers"] = unsupported_numbers(body, res["sources"])
+    res["edited"], res["show_edited"] = ed, True
+    ss.main_answer = body
+
+
+def render_plain(body, ar):
+    """عرض بسيط للإجابة الأصلية (دون expanders، لأنها تُعرض داخل expander)."""
+    i = 0
+    for is_point, text in split_points(body):
+        if is_point:
+            i += 1
+            render_answer(f"**{i})** {text}", ar)
+        else:
+            render_answer(text, ar)
+
+
+def apply_box(res, ar):
+    """زر «طبّق ملاحظات المراجع» وما بعده. لا يظهر في وضع الاستخراج (أسطره منسوخة حرفياً)."""
+    ss = st.session_state
+    if res.get("category") not in ("religious", "medical") or res.get("mode") == "extract":
+        return
+    ed = res.get("edited")
+    if ed:
+        if res.get("show_edited"):
+            with st.expander("📄 الإجابة الأصلية قبل التعديل"):
+                render_plain(res["answer"], ar)
+                for n in (res.get("review") or {}).get("notes", []):
+                    st.warning("🔎 " + n)
+            if st.button("↩️ ارجع إلى الأصلية", key="show_orig"):
+                res["show_edited"], ss.main_answer = False, res["answer"]
+                st.rerun()
+        elif st.button("✍️ اعرض المعدّلة", key="show_edit"):
+            res["show_edited"], ss.main_answer = True, ed["answer"]
+            st.rerun()
+        return
+    if res.get("edit_fail"):
+        mt = fail_box(res["edit_fail"], "edit")
+        if mt:
+            run_apply(res, ss.original_query, mt)
+            st.rerun()
+    if (res.get("review") or {}).get("notes") and st.button("✍️ طبّق ملاحظات المراجع", key="apply_review"):
+        run_apply(res, ss.original_query)
+        st.rerun()
+
+
 def show_review(res):
     review = res.get("review")
     if not review:
@@ -654,6 +737,7 @@ def render_points(res, ar):
 
 def show_result(res, ar):
     cat = res.get("category")
+    v = view_of(res)
     for n in res.get("notices") or []:
         st.caption("ℹ️ " + n)
     if res.get("failures"):
@@ -680,7 +764,7 @@ def show_result(res, ar):
                    + (f" · الوضع: {MODE_LABELS.get(res.get('mode'), '')}" if cat in ("religious", "medical") else ""))
         if res.get("mode") == "free":
             st.warning("⚠️ **وضع حر:** كُتبت الإجابة بقواعد الأسئلة العامة، وقد يتضمن بعضها كلاماً من معرفة "
-                       "النموذج (يبدأ بالرمز 🧠). لا يوجد فحص آلي للاقتباسات في هذا الوضع.")
+                       "النموذج (يبدأ بالرمز 🧠). الفحص الآلي يشمل ما يقتبسه النموذج بين « » فقط.")
         if res.get("truncated") is True:
             st.error("⚠️ **إجابة غير مكتملة**: قُطعت عند حد المخرجات، وقد ينقصها شرط أو تحذير.")
             tech_details(res["call"])
@@ -688,26 +772,42 @@ def show_result(res, ar):
                 rerun_with(res["used_fast"], llm.RETRY_MAX_TOKENS, res.get("mode"))
         elif res.get("truncated") is None:
             st.caption("تعذّر التأكد من اكتمال الإجابة (المنصة لم تُرجع سبب الانتهاء).")
-        if res.get("bad_numbers"):
+        if v.get("bad_numbers"):
             st.warning("🔢 أرقام في الإجابة لم تُوجد في نصوص المصادر المقروءة: "
-                       + "، ".join(res["bad_numbers"]) + ". تحقق منها قبل الاعتماد عليها.")
+                       + "، ".join(v["bad_numbers"]) + ". تحقق منها قبل الاعتماد عليها.")
         if cat in ("religious", "medical"):
-            render_points(res, ar)
+            render_points(v, ar)
         else:
-            render_answer(res["answer"], ar)
+            render_answer(v["answer"], ar)
             notes = (res.get("review") or {}).get("notes")
             if notes:
                 st.warning("🔎 ملاحظات المراجع:\n\n" + "\n".join(f"- {n}" for n in notes))
-        qc = res.get("quote_checks") or []
+        qc = v.get("quote_checks") or []
+        if v.get("mode") == "free" and cat in ("religious", "medical"):
+            iq = v.get("inline_quotes") or []
+            if iq:
+                ok = sum(1 for q in iq if q["ok"])
+                (st.caption if ok == len(iq) else st.warning)(
+                    f"📌 اقتباسات حرفية: {ok} من {len(iq)} مطابقة لنص المصدر.")
+                for q in iq:
+                    if not q["ok"]:
+                        render_answer(f"⚠️ غير موجود حرفياً في المصادر: «{q['quote']}»", ar)
+            else:
+                st.caption("📌 لم يقتبس النموذج نصاً حرفياً بين « »، فلا فحص آلي لهذه الإجابة.")
         if qc:
             ok = sum(1 for q in qc if q["ok"])
             (st.caption if ok == len(qc) else st.warning)(
                 f"📌 الاقتباسات: {ok} من {len(qc)} موجودة حرفياً في نص المصدر.")
-        elif res.get("quotes_missing"):
+        elif v.get("quotes_missing"):
             st.warning("📌 لم يُدرج النموذج قسم الاقتباسات، فلا يمكن التحقق الآلي من الإسناد.")
-        if res.get("unverified"):
-            st.warning(f"📌 {len(res['unverified'])} نقطة ليس لها نص أصلي مطابق. راجع مصدرها.")
-        show_review(res)
+        if v.get("unverified"):
+            st.warning(f"📌 {len(v['unverified'])} نقطة ليس لها نص أصلي مطابق. راجع مصدرها.")
+        if v is not res:
+            st.info("✍️ **عُدّلت هذه الإجابة بناءً على ملاحظات المراجع**، ولم يراجعها نموذج آخر."
+                    + (" (روجعت الإجابة الأصلية جزئياً لطولها.)" if (res.get("review") or {}).get("partial") else ""))
+        else:
+            show_review(res)
+        apply_box(res, ar)
         if res.get("raw_extract"):
             with st.expander("🔬 ردّ الاستخراج الخام لكل مصدر"):
                 for x in res["raw_extract"]:
@@ -728,18 +828,20 @@ def show_result(res, ar):
     srcs = res.get("sources") or []
     if srcs:
         st.markdown("#### 📚 " + ("المصادر" if ar else "Sources"))
-        cited = None if res.get("failed") else set(res.get("cited") or [])
+        cited = None if res.get("failed") else set(v.get("cited") or [])
         render_answer(S.sources_markdown(srcs, cited, ar), ar)
         with st.expander("🔍 تفاصيل المصادر"):
             for s in srcs:
                 if s.get("in_context"):
-                    render_answer(S.details_markdown(s, res.get("quote_checks"), ar), ar)
+                    render_answer(S.details_markdown(s, v.get("quote_checks"), ar), ar)
                     st.divider()
-    if res.get("answer"):
+    if v.get("answer"):
         with st.expander("📋 نسخ النص"):
-            st.code(res["answer"], language=None)
+            st.code(v["answer"], language=None)
         label = "⚠️ إجابة غير مكتملة\n\n" if res.get("truncated") is True else ""
-        full = label + res["answer"] + "\n\n---\n" + S.sources_markdown(srcs, set(res.get("cited") or []), ar)
+        if v is not res:
+            label += "✍️ عُدّلت بناءً على ملاحظات المراجع\n\n"
+        full = label + v["answer"] + "\n\n---\n" + S.sources_markdown(srcs, set(v.get("cited") or []), ar)
         st.download_button("⬇️ تنزيل الإجابة والمصادر (Markdown)", data=full, file_name="ai_answer.md",
                            mime="text/markdown", key="dl_main_answer")
 

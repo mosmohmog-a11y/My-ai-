@@ -505,6 +505,24 @@ def in_text(piece: str, text: str) -> bool:
     return bool(p) and p in squash(text)
 
 
+_INLINE = re.compile(r"«([^»\n]+)»")
+_STOCK = ("لم يرد في المصادر المرفقة", "لم أجد الرقم في المصادر", "لم يرد في المصادر المتاحة")
+
+
+def check_inline_quotes(body: str, sources: list[dict], min_words: int = 3) -> list[dict]:
+    """للوضع الحر: ما كتبه النموذج بين « » (ثلاث كلمات فأكثر): هل هو حرفي في نص أي مصدر مقروء؟"""
+    pool = squash(" ".join((x.get("text") or "") + " " + (x.get("snippet") or "")
+                           for x in sources if x.get("in_context", True)))
+    out = []
+    for m in _INLINE.finditer(body or ""):
+        q = re.sub(r"\s+", " ", m.group(1)).strip()
+        if len(q.split()) < min_words or q.strip(" .") in _STOCK:
+            continue
+        c = squash(q)
+        out.append({"quote": q, "ok": bool(c) and c in pool})
+    return out
+
+
 def unverified_points(body: str, checks: list[dict]) -> list[str]:
     """نقاط في الإجابة لا يوجد لأي من مصادرها اقتباس مطابق حرفياً."""
     ok = {c["n"] for c in checks if c["ok"]}
