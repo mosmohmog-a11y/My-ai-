@@ -537,23 +537,37 @@ def build_context(srcs: list[dict]) -> str:
 
 
 def _finalize(srcs: list[dict], religious: bool, notices: list[str]) -> str:
-    """يرقّم، يحدد المجموعات، ويطبق ميزانية السياق دون حذف صامت."""
+    """يستبعد غير المتعلق بالسؤال، ثم يطبق ميزانية السياق بقطع الأضعف مطابقة أولاً، ويرقّم."""
     live = [s for s in srcs if s["in_context"]]
-    S.assign_groups(live, religious=religious)
-    total, cut = 0, 0
-    for s in live:
-        s["n"] = len([x for x in live if x["n"] is not None and x["in_context"]]) + 1
-        size = len(_block(s))
-        if total + size > CONTEXT_BUDGET and total > 0:
-            s["in_context"], s["n"] = False, None
-            cut += 1
+    if religious:
+        off = [s for s in live if s["read"] and s["match"] == "none" and s["relation"] != "referred"]
+        if off and len(off) < len(live):  # لا نُفرغ السياق كله
+            for s in off:
+                s["in_context"], s["note"] = False, "لا يتعلق بسؤالك"
+            notices.append(f"{len(off)} مصدراً لا يتعلق بسؤالك لم يدخل في السياق؛ يظهر في «للاطلاع».")
+            live = [s for s in live if s["in_context"]]
+    for i, s in enumerate(live):
+        s["n"], s["group"] = i + 1, 0
+    keep, total = set(), 0
+    for i in sorted(range(len(live)), key=lambda i: (-live[i]["mscore"], i)):
+        size = len(_block(live[i]))
+        if total + size > CONTEXT_BUDGET and keep:
             continue
+        keep.add(i)
         total += size
+    cut = len(live) - len(keep)
+    kept = [s for i, s in enumerate(live) if i in keep]
+    for i, s in enumerate(live):
+        if i not in keep:
+            s["in_context"] = False
+    S.assign_groups(kept, religious=religious)
+    for i, s in enumerate(kept):
+        s["n"] = i + 1
     for s in srcs:
         if not s["in_context"]:
             s["n"] = None
     if cut:
-        notices.append(f"{cut} مصدراً لم يدخل في السياق لضيق الحجم؛ تظهر في «للاطلاع».")
+        notices.append(f"{cut} مصدراً لم يدخل في السياق لضيق الحجم (قُطع الأضعف مطابقة أولاً)؛ تظهر في «للاطلاع».")
     return build_context(srcs)
 
 

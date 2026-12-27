@@ -392,7 +392,9 @@ def split_points(body):
     out = []
     for line in (body or "").splitlines():
         m = _POINT.match(line)
-        if m:
+        if m and line.strip().endswith((":", "：")) and not re.search(r"\[\d", line):
+            out.append((False, line.strip()))  # سطر مرقّم ينتهي بنقطتين بلا مصدر: عنوان لا نقطة
+        elif m:
             out.append((True, m.group(1).strip()))
         elif line.strip():
             # سطر مزاح تحت نقطة (مثل أرقام المصادر) يتبع النقطة نفسها
