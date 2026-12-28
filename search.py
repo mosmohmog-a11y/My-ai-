@@ -293,7 +293,14 @@ def _terms(query: str, keywords: list[str]) -> list[str]:
 
 
 # ---------- الفرع الديني ----------
-def _religious_search(q: str, ar: bool, notices: list[str], tier: str) -> list[dict]:
+def _open_religious(q: str, ar: bool) -> list[dict]:
+    """بحث مفتوح بلا site: يلتقط الأقرب لمحتوى السؤال؛ نبقي صفحات المواقع الدينية المعروفة فقط."""
+    return [r for r in ddgs(q, 10, ar, "religious")
+            if S.religious_site(r.get("url", "")) and "/audio/" not in r.get("url", "")]
+
+
+def _religious_search(q: str, ar: bool, notices: list[str], tier: str,
+                      open_res: Optional[list[dict]] = None) -> list[dict]:
     group = [s for s in S.RELIGIOUS_SITES if s["tier"] == tier]
     if tier == "priority":
         jobs = [(f"site:{s['domain']} {q}", s["cap"] + 2) for s in group]
@@ -301,7 +308,7 @@ def _religious_search(q: str, ar: bool, notices: list[str], tier: str) -> list[d
         others = [s for s in group if s["key"] != "shamela"]
         jobs = [(f"({q}) (" + " OR ".join(f"site:{s['domain']}" for s in others) + ")", 10),
                 (f"site:shamela.ws {q}", 6)]
-    lists = _pool(lambda j: ddgs(j[0], j[1], ar, "religious"), jobs, 5)
+    lists = _pool(lambda j: ddgs(j[0], j[1], ar, "religious"), jobs, 5) + [open_res or []]
     found: dict[str, list[dict]] = {}
     for lst in lists:
         for r in lst:
@@ -434,8 +441,10 @@ def _religious_branch(question: str, terms: list[str], ar: bool, detailed: bool,
     """الأساسية بالترتيب أولاً. الإضافية تُبحث عناوينها دائماً:
     إن لم توجد مطابقة قوية في الأساسية (أو طُلب التوسيع) تُقرأ كاملة، وإلا تُستبدل بها أضعف صفحتين."""
     t = time.time()
-    prio_found = _religious_search(question, ar, notices, "priority")
-    extra_found = _religious_search(question, ar, notices, "extra")
+    open_res = _open_religious(question, ar)
+    debug.append(f"البحث المفتوح: {len(open_res)} صفحة من مواقع دينية معروفة")
+    prio_found = _religious_search(question, ar, notices, "priority", open_res)
+    extra_found = _religious_search(question, ar, notices, "extra", open_res)
     timings["search"] = round(time.time() - t, 1)
     t = time.time()
     allsrc: list[dict] = []
