@@ -60,6 +60,15 @@ _TOKEN_PARAM = {
     "google": "max_tokens",
 }
 
+# جزء الطلب الذي يوقف التفكير لكل منصة (OpenRouter وGroq موثّقان؛ Cloudflare وGoogle محاولة يؤكدها الفحص المسبق)
+_NT_PARAMS = {
+    "cloudflare": {"chat_template_kwargs": {"enable_thinking": False}},
+    "openrouter": {"reasoning": {"enabled": False}},
+    "groq": {"reasoning_effort": "none"},
+    "google": {"reasoning_effort": "none"},
+}
+GROQ_LIMIT = 2000   # الطلب بحد أكبر يتجاوز سقف الرموز في الدقيقة عند Groq (429)
+
 _TRAINS_DATA = {"google": True, "openrouter": "maybe"}
 _CATEGORY_AR = {"religious": "الدينية", "medical": "الطبية"}
 
@@ -204,20 +213,59 @@ def set_fast(platform: str, model: str) -> None:
     st.session_state["_fast_sel"] = (platform, model)
 
 
-def fast_limit(model: str) -> int:
-    """Granite يكفيه الحد الصغير؛ غيره قد "يفكر" فيحتاج الحد الكبير."""
-    return SMALL_MAX_TOKENS if "granite" in (model or "").lower() else BIG_MAX_TOKENS
+def fast_limit(model: str, platform: Optional[str] = None) -> int:
+    """Granite يكفيه الحد الصغير؛ غيره قد "يفكر" فيحتاج الحد الكبير. وGroq له سقف."""
+    base = SMALL_MAX_TOKENS if "granite" in (model or "").lower() else BIG_MAX_TOKENS
+    return min(base, GROQ_LIMIT) if platform == "groq" else base
+
+
+# ---------- مفاتيح إيقاف التفكير (لكل دور: big / fast / rev) ----------
+def no_think(role: Optional[str]) -> bool:
+    try:
+        return bool(role) and bool(st.session_state.get("_nothink", {}).get(role))
+    except Exception:
+        return False
+
+
+def set_no_think(role: str, value: bool) -> None:
+    st.session_state.setdefault("_nothink", {})[role] = bool(value)
 
 
 def fast_available() -> bool:
     return fast_selection()[0] in available_platforms()
 
 
+def _cf_live_models() -> list[str]:
+    """نماذج الكتابة المتاحة لحسابك من Cloudflare؛ المعروفة أولاً، وإن فشل الجلب فالمعروفة وحدها."""
+    sec = _secrets()
+    if not _cf_ready():
+        return list(CF_MODELS)
+    live: list[str] = []
+    try:
+        url = f"https://api.cloudflare.com/client/v4/accounts/{sec['cloudflare_id']}/ai/models/search"
+        for page in (1, 2, 3):
+            r = requests.get(url, headers={"Authorization": f"Bearer {sec['cloudflare_token']}"},
+                             params={"task": "Text Generation", "per_page": 100, "page": page}, timeout=15)
+            if r.status_code != 200:
+                log_error(f"[cloudflare] قائمة النماذج: HTTP {r.status_code}")
+                break
+            items = (r.json() or {}).get("result") or []
+            live += [str(m.get("name")) for m in items if str(m.get("name", "")).startswith("@cf/")]
+            if len(items) < 100:
+                break
+    except Exception as e:  # noqa: BLE001
+        log_error(f"[cloudflare] قائمة النماذج: {type(e).__name__}")
+    extra = sorted(m for m in set(live) if m not in CF_MODELS)
+    return list(CF_MODELS) + extra
+
+
 def list_models(platform: str, free_only: bool = False) -> list[str]:
     """أسماء نماذج المنصة. قائمة فارغة إن فشل الجلب (تُكتب يدوياً)."""
-    if platform == "cloudflare":
-        return list(CF_MODELS)
     cache = st.session_state.setdefault("_model_lists", {})
+    if platform == "cloudflare":
+        if "cloudflare" not in cache:
+            cache["cloudflare"] = _cf_live_models()
+        return list(cache["cloudflare"])
     ids = cache.get(platform)
     if ids is None:
         _, key = _openai_target(platform)
@@ -307,10 +355,34 @@ def _extract(data: dict) -> tuple[Optional[str], Optional[str], bool]:
     return None, None, False
 
 
+def _reasoned(data: dict) -> bool:
+    """هل فكّر النموذج فعلاً (نص تفكير أو رموز تفكير في الاستهلاك)؟"""
+    res = data.get("result") if isinstance(data.get("result"), dict) else data
+    try:
+        ch = ((res or {}).get("choices") or [{}])[0] or {}
+        msg = ch.get("message") or {}
+        if (msg.get("reasoning_content") or msg.get("reasoning") or msg.get("reasoning_details")):
+            return True
+        det = ((res or {}).get("usage") or {}).get("completion_tokens_details") or {}
+        return bool(det.get("reasoning_tokens"))
+    except Exception:
+        return False
+
+
+def _nothink_rejected(label: str, r: requests.Response) -> str:
+    try:
+        log_error(f"[{label}] رُفض أمر إيقاف التفكير HTTP {r.status_code}: {(r.text or '')[:200]}")
+    except Exception:
+        pass
+    return f"النموذج على {label} لا يقبل أمر إيقاف التفكير ({r.status_code})."
+
+
 def error_kind(err: Optional[str]) -> Optional[str]:
     """نوع الفشل: length | timeout | quota | auth | model | network | empty | other."""
     if not err:
         return None
+    if "إيقاف التفكير" in err:
+        return "nothink"
     if "ارفع الحد" in err:
         return "length"
     if "المهلة" in err or "(408)" in err or "(504)" in err:
@@ -321,6 +393,8 @@ def error_kind(err: Optional[str]) -> Optional[str]:
         return "auth"
     if "(404)" in err:
         return "model"
+    if "(400)" in err:
+        return "badreq"
     if "الشبكة" in err:
         return "network"
     if "فارغة" in err:
@@ -344,7 +418,7 @@ def _cf_token_param(model: str) -> str:
 
 
 def _call_cloudflare(model: str, messages: list, temperature: float,
-                     max_tokens: Optional[int], timeout: int) -> dict:
+                     max_tokens: Optional[int], timeout: int, nothink: bool = False) -> dict:
     sec = _secrets()
     url = (f"https://api.cloudflare.com/client/v4/accounts/"
            f"{sec['cloudflare_id']}/ai/run/{model}")
@@ -353,10 +427,13 @@ def _call_cloudflare(model: str, messages: list, temperature: float,
     payload: dict[str, Any] = {"messages": messages, "temperature": temperature}
     if max_tokens:
         payload[_cf_token_param(model)] = max_tokens
+    if nothink:
+        payload.update(_NT_PARAMS["cloudflare"])
     r = requests.post(url, headers=headers, json=payload, timeout=timeout)
     if r.status_code >= 400:
-        return {"text": None, "error": _http_error("Cloudflare", r),
-                "finish": None, "usage": None}
+        err = _nothink_rejected("Cloudflare", r) if nothink and r.status_code in (400, 422) \
+            else _http_error("Cloudflare", r)
+        return {"text": None, "error": err, "finish": None, "usage": None}
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
     res = data.get("result") if isinstance(data.get("result"), dict) else {}
@@ -366,7 +443,7 @@ def _call_cloudflare(model: str, messages: list, temperature: float,
     if not finish and max_tokens and used and used >= max_tokens:
         finish = "length"
     return {"text": text, "error": None if text else _empty_error(only_reasoning, finish),
-            "finish": finish, "usage": usage}
+            "finish": finish, "usage": usage, "reasoned": _reasoned(data)}
 
 
 # ---------- Groq / OpenRouter / Google ----------
@@ -384,7 +461,7 @@ def _openai_target(platform: str) -> tuple[Optional[str], str]:
 
 def _call_openai_compatible(platform: str, model: str, messages: list,
                             temperature: float, max_tokens: Optional[int],
-                            timeout: int) -> dict:
+                            timeout: int, nothink: bool = False) -> dict:
     label = PLATFORM_LABELS.get(platform, platform)
     url, key = _openai_target(platform)
     if not url or not key:
@@ -393,19 +470,23 @@ def _call_openai_compatible(platform: str, model: str, messages: list,
     payload: dict[str, Any] = {"model": model, "messages": messages, "temperature": temperature}
     if max_tokens:
         payload[_TOKEN_PARAM.get(platform, "max_tokens")] = max_tokens
+    if nothink:
+        payload.update(_NT_PARAMS.get(platform, {}))
     r = requests.post(url, headers=headers, json=payload, timeout=timeout)
     if r.status_code >= 400:
-        return {"text": None, "error": _http_error(label, r), "finish": None, "usage": None}
+        err = _nothink_rejected(label, r) if nothink and r.status_code in (400, 422) \
+            else _http_error(label, r)
+        return {"text": None, "error": err, "finish": None, "usage": None}
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
     return {"text": text, "error": None if text else _empty_error(only_reasoning, finish),
-            "finish": finish, "usage": data.get("usage")}
+            "finish": finish, "usage": data.get("usage"), "reasoned": _reasoned(data)}
 
 
 # ---------- الدالة الموحدة ----------
 def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = None,
          temperature: float = 0.2, max_tokens: Optional[int] = BIG_MAX_TOKENS,
-         timeout: int = 150, retries: int = 1) -> dict[str, Any]:
+         timeout: int = 150, retries: int = 1, role: Optional[str] = None) -> dict[str, Any]:
     """
     يُرجع: ok, text, platform, model, error, finish_reason, truncated, usage.
     truncated: True قُطعت بسبب الحد، False انتهت طبيعياً، None غير معروف.
@@ -413,7 +494,8 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
     """
     base = {"ok": False, "text": None, "platform": platform, "model": model or "",
             "error": None, "finish_reason": None, "truncated": None, "usage": None,
-            "error_kind": None, "max_tokens": max_tokens, "elapsed": 0.0}
+            "error_kind": None, "max_tokens": max_tokens, "elapsed": 0.0, "reasoned": None}
+    nothink = no_think(role)
     if platform not in available_platforms():
         label = PLATFORM_LABELS.get(platform, platform)
         base["error"] = f"المنصة {label} غير متاحة (لا مفتاح في الأسرار)."
@@ -429,13 +511,13 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
     for attempt in range(max(1, retries)):
         try:
             if platform == "cloudflare":
-                out = _call_cloudflare(mdl, messages, temperature, max_tokens, timeout)
+                out = _call_cloudflare(mdl, messages, temperature, max_tokens, timeout, nothink)
             else:
                 out = _call_openai_compatible(platform, mdl, messages, temperature,
-                                              max_tokens, timeout)
+                                              max_tokens, timeout, nothink)
             # تُحفظ معلومات آخر محاولة حتى عند الفشل (للتفاصيل التقنية)
             base.update(finish_reason=out["finish"], usage=out["usage"],
-                        truncated=_finish_info(out["finish"]))
+                        truncated=_finish_info(out["finish"]), reasoned=out.get("reasoned"))
             if out["text"]:
                 base.update(elapsed=round(time.time() - started, 1))
                 base.update(ok=True, text=out["text"], finish_reason=out["finish"],
@@ -444,7 +526,7 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
             last_err = out["error"] or "استجابة فارغة."
             log_error(f"[{platform}] {last_err} model={mdl} finish={out['finish']} "
                       f"usage={out['usage']}")
-            if any(c in last_err for c in ("(429)", "(401)", "(402)", "(403)", "(404)")):
+            if any(c in last_err for c in ("(429)", "(401)", "(402)", "(403)", "(404)", "(400)", "(422)")):
                 break
             if "ارفع الحد" in last_err:
                 break
@@ -462,6 +544,40 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
     base["error_kind"] = error_kind(base["error"])
     base["elapsed"] = round(time.time() - started, 1)
     return base
+
+
+# ---------- الفحص المسبق لإيقاف التفكير ----------
+def preflight(role: str, platform: str, model: str) -> Optional[str]:
+    """نداء صغير جداً: يتأكد أن النموذج يقبل أمر الإيقاف ولا يفكر فعلاً.
+    يُرجع None إن نجح (ويُحفظ للجلسة)، وإلا نص سبب الفشل."""
+    cache = st.session_state.setdefault("_nt_ok", {})
+    if cache.get((platform, model)):
+        return None
+    label = f"{PLATFORM_LABELS.get(platform, platform)} / {model}"
+    r = chat([{"role": "user", "content": "أجب بكلمة واحدة: نعم"}], platform, model,
+             0.0, 10, 40, 1, role=role)
+    if r["error_kind"] == "nothink":
+        return f"{label}: النموذج لا يقبل أمر إيقاف التفكير."
+    if r["reasoned"] or "<think" in (r["text"] or "") or \
+            (not r["ok"] and r["error_kind"] in ("length", "empty")):
+        return f"{label}: لم يتوقف النموذج عن التفكير رغم الأمر."
+    if not r["ok"]:
+        return f"{label}: تعذر الفحص المسبق. {r['error']}"
+    cache[(platform, model)] = True
+    return None
+
+
+def preflight_all(big: tuple[str, str]) -> list[str]:
+    """يفحص كل دور فعّل عليه المستخدم «تفكير: متوقف». يُرجع قائمة الإخفاقات."""
+    jobs = [("big", *big), ("fast", *fast_selection()), ("rev", *reviewer_selection())]
+    out, seen = [], set()
+    for role, p, m in jobs:
+        if no_think(role) and (p, m) not in seen:
+            seen.add((p, m))
+            msg = preflight(role, p, m)
+            if msg:
+                out.append(msg)
+    return out
 
 
 # ---------- الصور (على Cloudflare دائماً) ----------
@@ -582,7 +698,7 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
     )
     rp, rm = reviewer_selection()
     out = chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
-               max_tokens or REVIEW_MAX_TOKENS, 180)
+               max_tokens or REVIEW_MAX_TOKENS, 180, role="rev")
     if not out["ok"]:
         log_error(f"[reviewer] {out['error']}")
         res.update(status="failed", error=out["error"] or "استجابة فارغة.")
@@ -645,4 +761,4 @@ def reviewer_rewrite(question: str, answer: str, quotes: str, sources_text: str,
         + "ملاحظات المراجع:\n" + "\n".join(f"- {n}" for n in notes)
         + f"\n\nالمصادر:\n{(sources_text or '')[:REVIEW_INPUT_CHARS]}")
     return chat([{"role": "user", "content": prompt}], rp, rm, 0.1,
-                max_tokens or REVIEW_MAX_TOKENS, 240)
+                max_tokens or REVIEW_MAX_TOKENS, 240, role="rev")

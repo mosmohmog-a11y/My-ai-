@@ -117,7 +117,16 @@ def pick_model(role, title, start_platform, start_model):
     if llm.is_thinking_model(model):
         st.caption("⚠️ هذا النموذج يبدو من النوع الذي يفكّر (من اسمه): يستهلك حصة أكبر، "
                    "وقد ينتهي حد المخرجات قبل أن يكتب إجابة.")
+    think_button(role)
     return plat, model
+
+
+def think_button(role):
+    """زر لكل دور: «يعمل» (لا يُرسَل شيء) أو «متوقف» (يُرسَل أمر إيقاف التفكير ويُفحص مسبقاً)."""
+    off = llm.no_think(role)
+    if st.button(f"🧠 تفكير النموذج: {'متوقف' if off else 'يعمل'}", key=f"think_{role}"):
+        llm.set_no_think(role, not off)
+        st.rerun()
 
 
 # ---------- أوضاع الإجابة (للديني والطبي) ----------
@@ -179,6 +188,8 @@ def settings():
         if st.checkbox("⚡ فرض النموذج السريع لكل الأسئلة", value=False, key="force_fast"):
             st.warning("النموذج السريع قد يضعف في الأسئلة المعقدة. لا تصعيد تلقائياً.")
         mode_selectors()
+        st.caption("🧠 لا يُرسَل أمر إيقاف التفكير إلا إذا جعلتَ زر الدور «متوقف»، ويُفحص قبل بدء البحث؛ "
+                   "فإن لم يقبله النموذج أو لم يتوقف فعلاً أُلغيت العملية برسالة.")
         st.caption("قراءة الصور تبقى على Cloudflare.")
         for c in ("religious", "medical"):
             for p in dict.fromkeys((plat, fp, rp)):
@@ -209,13 +220,16 @@ def unsupported_numbers(body, sources):
 
 # ---------- رسائل الفشل ----------
 FAIL_TEXT = {
-    "length": "انتهى حد المخرجات قبل اكتمال الإجابة.",
-    "timeout": "انتهت مهلة انتظار النموذج.",
-    "quota": "انتهت الحصة أو معدل الطلبات.",
-    "auth": "مفتاح المنصة مرفوض.",
-    "model": "اسم النموذج غير موجود.",
-    "network": "تعذر الاتصال.",
-    "empty": "أعاد النموذج استجابة فارغة.",
+    "length": "انتهى حد المخرجات قبل اكتمال الإجابة. ارفع الحد.",
+    "timeout": "انتهت المهلة. أعد المحاولة — أو جرّب نموذجاً أسرع.",
+    "quota": "انتهت الحصة المجانية. جرّب غداً — أو اختر نموذجاً/منصة أخرى.",
+    "auth": "المفتاح غير صالح. تحقق من الإعدادات.",
+    "model": "النموذج غير متاح على هذه المنصة (ربما حُذف). اختر نموذجاً آخر.",
+    "badreq": "حد المخرجات أكبر من حد النموذج. قلّل الحد — أو اختر نموذجاً آخر.",
+    "nothink": "هذا النموذج لا يقبل إيقاف التفكير. اجعل زر «تفكير النموذج» على «يعمل» أو اختر نموذجاً آخر.",
+    "network": "تعذر الاتصال. تحقق من الشبكة.",
+    "empty": "استجابة فارغة. أعد المحاولة.",
+    "other": "خطأ تقني. أعد المحاولة.",
 }
 
 
@@ -229,12 +243,13 @@ def tech_details(r):
 def fail_box(r, key):
     """يعرض سبب الفشل وزراً مناسباً. يُرجع حد المخرجات المطلوب عند الضغط، وإلا None."""
     kind = r.get("error_kind")
-    st.error(f"لم تصل إجابة: {FAIL_TEXT.get(kind, 'خطأ من النموذج.')} {r.get('error') or ''}")
+    st.error(f"لم تصل إجابة: {FAIL_TEXT.get(kind, 'خطأ من النموذج.')}"
+             + (f" {r.get('error') or ''}" if kind in ("other", None) else ""))
     tech_details(r)
     if kind == "length":
         if st.button("⬆️ أعد المحاولة بحد أكبر", key=key + "_big"):
             return llm.RETRY_MAX_TOKENS
-    elif kind not in ("quota", "auth", "model"):
+    elif kind not in ("quota", "auth", "model", "badreq", "nothink"):
         if st.button("🔁 أعد المحاولة", key=key + "_again"):
             return r.get("max_tokens") or llm.BIG_MAX_TOKENS
     return None
@@ -249,10 +264,10 @@ def ask(msgs, plat, model, fast, max_tokens=None):
     """استدعاء واحد دون إعادة تلقائية."""
     if fast:
         fp, fm = llm.fast_selection()
-        mt = max_tokens or llm.fast_limit(fm)
-        return llm.chat(msgs, fp, fm, 0.2, mt, _timeout(mt))
+        mt = max_tokens or llm.fast_limit(fm, fp)
+        return llm.chat(msgs, fp, fm, 0.2, mt, _timeout(mt), role="fast")
     mt = max_tokens or llm.BIG_MAX_TOKENS
-    return llm.chat(msgs, plat, model, max_tokens=mt, timeout=max(150, _timeout(mt)))
+    return llm.chat(msgs, plat, model, max_tokens=mt, timeout=max(150, _timeout(mt)), role="big")
 
 
 # ---------- المراحل ----------
@@ -263,7 +278,7 @@ def run_agent(plat, model, max_tokens):
     with st.spinner("🧠 الوكيل المركزي يحلل السؤال..."):
         r = llm.chat([{"role": "system", "content": "أنت خبير هندسة استعلامات. تخرج JSON فقط."},
                       {"role": "user", "content": P.AGENT_PROMPT.replace("__Q__", eff[:3000])}],
-                     plat, model, max_tokens=max_tokens)
+                     plat, model, max_tokens=max_tokens, role="big")
     if not r["ok"]:
         ss.agent_fail = r
         st.rerun()
@@ -335,6 +350,12 @@ def stage1(plat, model):
         return
     if not allow_train:
         st.warning("لم يُرسل السؤال. غيّر المنصة أو أكّد الإذن.")
+        return
+    with st.spinner("🧠 فحص إيقاف التفكير..."):
+        bad = llm.preflight_all((plat, model))
+    if bad:
+        st.error("أُلغيت العملية قبل البحث:\n\n" + "\n\n".join(f"- {b}" for b in bad)
+                 + "\n\nاختر نموذجاً آخر، أو اجعل زر «تفكير النموذج» على «يعمل».")
         return
     ss.agent_fail, ss.file_info = None, None
     ss.has_uploaded_file = False
@@ -453,11 +474,11 @@ def run_extraction(srcs, question, main_q, max_tokens=None):
     يُرجع استجابة بشكل llm.chat() نصها نقاط جاهزة."""
     fp, fm = llm.fast_selection()
     live = [s for s in srcs["sources"] if s.get("in_context") and s.get("text")][:8]
-    mt = max_tokens or llm.fast_limit(fm)
+    mt = max_tokens or llm.fast_limit(fm, fp)
 
     def one(s):
         return llm.chat(P.build_extract(question, s.get("title", ""), s["text"]),
-                        fp, fm, 0.0, mt, _timeout(mt))
+                        fp, fm, 0.0, mt, _timeout(mt), role="fast")
 
     results = Q._pool(one, live, 3)
     fails = [r for r in results if not r["ok"]]
