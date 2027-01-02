@@ -321,8 +321,46 @@ def _finish_info(finish: Optional[str]) -> Optional[bool]:
     return False
 
 
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)bearer\s+\S+"),
+    re.compile(r"\b(?:gsk_|sk-or-|sk-|AIza)[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"\b[A-Za-z0-9_]{32,}\b"),   # أي رمز طويل يشبه مفتاحاً (المعرفات ذات الشرطات تبقى)
+)
+_SNIPPET_CHARS = 300
+
+
+def _redact(text: str) -> str:
+    """يحجب أي نص يشبه مفتاحاً قبل عرضه أو تسجيله."""
+    for pat in _SECRET_PATTERNS:
+        text = pat.sub("[محجوب]", text)
+    return text
+
+
+def _body_snippet(r: requests.Response, limit: int = _SNIPPET_CHARS) -> str:
+    """مقتطف من نص ردّ المنصة: محجوب المفاتيح، في سطر واحد، بلا علامات تكسر العرض."""
+    try:
+        raw = r.text or ""
+    except Exception:
+        return ""
+    s = _redact(" ".join(raw.split())).replace("`", "'")
+    return s[:limit]
+
+
+def _mentions_thinking(body: str) -> bool:
+    low = (body or "").lower()
+    return any(k in low for k in ("enable_thinking", "chat_template_kwargs", "reasoning", "thinking"))
+
+
+def _is_schema_error(body: str) -> bool:
+    """النموذج يطلب حقولاً غير حقول المحادثة (مثل clef وclairic)."""
+    low = (body or "").lower()
+    return "required properties" in low or "must have required property" in low
+
+
 def _http_error(label: str, r: requests.Response) -> str:
     code = r.status_code
+    snippet = _body_snippet(r)
+    log_error(f"[{label}] HTTP {code}: {snippet}")   # يُسجَّل نص الردّ لكل رمز خطأ
     if code == 429:
         return f"نفدت الحصة أو معدل الطلبات (429) على {label}."
     if code == 402:
@@ -331,12 +369,21 @@ def _http_error(label: str, r: requests.Response) -> str:
         return f"مفتاح {label} غير صالح أو غير مسموح ({code})."
     if code == 404:
         return f"النموذج غير موجود على {label} (404). راجع اسم النموذج."
-    try:
-        snippet = (r.text or "")[:200]
-    except Exception:
-        snippet = ""
-    log_error(f"[{label}] HTTP {code}: {snippet}")
+    if code in (400, 422) and _is_schema_error(snippet):
+        return f"النموذج على {label} لا يقبل صيغة المحادثة ({code})."
     return f"خطأ من {label} ({code})."
+
+
+def _api_error(label: str, r: requests.Response, nothink: bool) -> dict:
+    """يحوّل ردّ الخطأ إلى {error, detail}. «إيقاف التفكير» لا يُنسب إلا إذا ذكره الرد نفسه."""
+    detail = _body_snippet(r)
+    if nothink and r.status_code in (400, 422) and _mentions_thinking(detail) \
+            and not _is_schema_error(detail):
+        log_error(f"[{label}] HTTP {r.status_code}: {detail}")
+        err = f"النموذج على {label} لا يقبل أمر إيقاف التفكير ({r.status_code})."
+    else:
+        err = _http_error(label, r)
+    return {"error": err, "detail": detail}
 
 
 def _extract(data: dict) -> tuple[Optional[str], Optional[str], bool]:
@@ -369,20 +416,14 @@ def _reasoned(data: dict) -> bool:
         return False
 
 
-def _nothink_rejected(label: str, r: requests.Response) -> str:
-    try:
-        log_error(f"[{label}] رُفض أمر إيقاف التفكير HTTP {r.status_code}: {(r.text or '')[:200]}")
-    except Exception:
-        pass
-    return f"النموذج على {label} لا يقبل أمر إيقاف التفكير ({r.status_code})."
-
-
 def error_kind(err: Optional[str]) -> Optional[str]:
-    """نوع الفشل: length | timeout | quota | auth | model | network | empty | other."""
+    """نوع الفشل: nothink | schema | length | timeout | quota | auth | model | badreq | network | empty | other."""
     if not err:
         return None
     if "إيقاف التفكير" in err:
         return "nothink"
+    if "صيغة المحادثة" in err:
+        return "schema"
     if "ارفع الحد" in err:
         return "length"
     if "المهلة" in err or "(408)" in err or "(504)" in err:
@@ -393,7 +434,7 @@ def error_kind(err: Optional[str]) -> Optional[str]:
         return "auth"
     if "(404)" in err:
         return "model"
-    if "(400)" in err:
+    if "(400)" in err or "(422)" in err:
         return "badreq"
     if "الشبكة" in err:
         return "network"
@@ -431,9 +472,9 @@ def _call_cloudflare(model: str, messages: list, temperature: float,
         payload.update(_NT_PARAMS["cloudflare"])
     r = requests.post(url, headers=headers, json=payload, timeout=timeout)
     if r.status_code >= 400:
-        err = _nothink_rejected("Cloudflare", r) if nothink and r.status_code in (400, 422) \
-            else _http_error("Cloudflare", r)
-        return {"text": None, "error": err, "finish": None, "usage": None}
+        e = _api_error("Cloudflare", r, nothink)
+        return {"text": None, "error": e["error"], "detail": e["detail"],
+                "finish": None, "usage": None}
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
     res = data.get("result") if isinstance(data.get("result"), dict) else {}
@@ -474,9 +515,9 @@ def _call_openai_compatible(platform: str, model: str, messages: list,
         payload.update(_NT_PARAMS.get(platform, {}))
     r = requests.post(url, headers=headers, json=payload, timeout=timeout)
     if r.status_code >= 400:
-        err = _nothink_rejected(label, r) if nothink and r.status_code in (400, 422) \
-            else _http_error(label, r)
-        return {"text": None, "error": err, "finish": None, "usage": None}
+        e = _api_error(label, r, nothink)
+        return {"text": None, "error": e["error"], "detail": e["detail"],
+                "finish": None, "usage": None}
     data = r.json() or {}
     text, finish, only_reasoning = _extract(data)
     return {"text": text, "error": None if text else _empty_error(only_reasoning, finish),
@@ -494,8 +535,10 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
     """
     base = {"ok": False, "text": None, "platform": platform, "model": model or "",
             "error": None, "finish_reason": None, "truncated": None, "usage": None,
-            "error_kind": None, "max_tokens": max_tokens, "elapsed": 0.0, "reasoned": None}
+            "error_kind": None, "max_tokens": max_tokens, "elapsed": 0.0, "reasoned": None,
+            "detail": None, "nothink": False}
     nothink = no_think(role)
+    base["nothink"] = bool(nothink)
     if platform not in available_platforms():
         label = PLATFORM_LABELS.get(platform, platform)
         base["error"] = f"المنصة {label} غير متاحة (لا مفتاح في الأسرار)."
@@ -517,7 +560,8 @@ def chat(messages: list, platform: str = "cloudflare", model: Optional[str] = No
                                               max_tokens, timeout, nothink)
             # تُحفظ معلومات آخر محاولة حتى عند الفشل (للتفاصيل التقنية)
             base.update(finish_reason=out["finish"], usage=out["usage"],
-                        truncated=_finish_info(out["finish"]), reasoned=out.get("reasoned"))
+                        truncated=_finish_info(out["finish"]), reasoned=out.get("reasoned"),
+                        detail=out.get("detail"))
             if out["text"]:
                 base.update(elapsed=round(time.time() - started, 1))
                 base.update(ok=True, text=out["text"], finish_reason=out["finish"],
@@ -556,13 +600,19 @@ def preflight(role: str, platform: str, model: str) -> Optional[str]:
     label = f"{PLATFORM_LABELS.get(platform, platform)} / {model}"
     r = chat([{"role": "user", "content": "أجب بكلمة واحدة: نعم"}], platform, model,
              0.0, 10, 40, 1, role=role)
+    seen = f" — رد المنصة: `{r['detail']}`" if r.get("detail") else ""
     if r["error_kind"] == "nothink":
-        return f"{label}: النموذج لا يقبل أمر إيقاف التفكير."
+        return f"{label}: النموذج لا يقبل أمر إيقاف التفكير.{seen}"
+    if r["error_kind"] == "schema":
+        return f"{label}: هذا النموذج لا يقبل صيغة المحادثة، فلا يصلح لهذا الدور.{seen}"
     if r["reasoned"] or "<think" in (r["text"] or "") or \
             (not r["ok"] and r["error_kind"] in ("length", "empty")):
         return f"{label}: لم يتوقف النموذج عن التفكير رغم الأمر."
     if not r["ok"]:
-        return f"{label}: تعذر الفحص المسبق. {r['error']}"
+        hint = ""
+        if r["error_kind"] == "badreq" and r.get("nothink"):
+            hint = " قد يكون السبب معامل إيقاف التفكير؛ جرّب «يعمل»، أو اقرأ ردّ المنصة."
+        return f"{label}: تعذر الفحص المسبق. {r['error']}{seen}{hint}"
     cache[(platform, model)] = True
     return None
 
@@ -701,7 +751,8 @@ def reviewer_warnings(question: str, answer: str, sources_text: str = "",
                max_tokens or REVIEW_MAX_TOKENS, 180, role="rev")
     if not out["ok"]:
         log_error(f"[reviewer] {out['error']}")
-        res.update(status="failed", error=out["error"] or "استجابة فارغة.")
+        res.update(status="failed", error=out["error"] or "استجابة فارغة.",
+                   error_kind=out.get("error_kind"), detail=out.get("detail"))
         return res
     text = out["text"].strip()
     kept = []

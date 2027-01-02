@@ -225,7 +225,8 @@ FAIL_TEXT = {
     "quota": "انتهت الحصة المجانية. جرّب غداً — أو اختر نموذجاً/منصة أخرى.",
     "auth": "المفتاح غير صالح. تحقق من الإعدادات.",
     "model": "النموذج غير متاح على هذه المنصة (ربما حُذف). اختر نموذجاً آخر.",
-    "badreq": "حد المخرجات أكبر من حد النموذج. قلّل الحد — أو اختر نموذجاً آخر.",
+    "badreq": "رفضت المنصة الطلب. نصّ ردّها تحت هذه الرسالة وفي «تفاصيل تقنية».",
+    "schema": "هذا النموذج لا يقبل صيغة المحادثة، فلا يصلح لهذا الدور. اختر نموذجاً آخر.",
     "nothink": "هذا النموذج لا يقبل إيقاف التفكير. اجعل زر «تفكير النموذج» على «يعمل» أو اختر نموذجاً آخر.",
     "network": "تعذر الاتصال. تحقق من الشبكة.",
     "empty": "استجابة فارغة. أعد المحاولة.",
@@ -237,7 +238,8 @@ def tech_details(r):
     with st.expander("تفاصيل تقنية"):
         st.code(f"model: {r.get('model')}\nfinish_reason: {r.get('finish_reason')}\n"
                 f"max_tokens: {r.get('max_tokens')}\nusage: {r.get('usage')}\n"
-                f"time: {r.get('elapsed')}s\nerror: {r.get('error')}", language=None)
+                f"time: {r.get('elapsed')}s\nthinking_off_sent: {r.get('nothink')}\n"
+                f"error: {r.get('error')}\nplatform_reply: {r.get('detail')}", language=None)
 
 
 def fail_box(r, key):
@@ -245,11 +247,16 @@ def fail_box(r, key):
     kind = r.get("error_kind")
     st.error(f"لم تصل إجابة: {FAIL_TEXT.get(kind, 'خطأ من النموذج.')}"
              + (f" {r.get('error') or ''}" if kind in ("other", None) else ""))
+    if r.get("detail") and kind in ("badreq", "schema", "nothink", "model", "auth", "quota"):
+        st.caption(f"ردّ المنصة: `{r['detail']}`")
+    if kind == "badreq" and r.get("nothink"):
+        st.caption("كان زر «تفكير النموذج» على «متوقف»؛ إن كان ردّ المنصة يشير إليه "
+                   "فاجعله «يعمل» أو اختر نموذجاً آخر.")
     tech_details(r)
     if kind == "length":
         if st.button("⬆️ أعد المحاولة بحد أكبر", key=key + "_big"):
             return llm.RETRY_MAX_TOKENS
-    elif kind not in ("quota", "auth", "model", "badreq", "nothink"):
+    elif kind not in ("quota", "auth", "model", "badreq", "schema", "nothink"):
         if st.button("🔁 أعد المحاولة", key=key + "_again"):
             return r.get("max_tokens") or llm.BIG_MAX_TOKENS
     return None
@@ -783,11 +790,14 @@ def show_review(res):
         st.caption("🔎 راجع نموذج آخر الإجابة ولم يجد ملاحظات (مراجعة تقريبية وليست ضماناً).")
     elif status == "failed":
         st.warning(f"🔎 **لم تُراجع هذه الإجابة** ({review.get('error')}).")
+        if review.get("detail"):
+            st.caption(f"ردّ المنصة: `{review['detail']}`")
     elif status == "unavailable":
         st.caption("🔎 لم تُراجع الإجابة: المراجع غير متاح.")
     if review.get("partial") and status in ("ok", "notes"):
         st.caption("روجع الجزء الأول فقط من الإجابة والمصادر لطولها.")
-    if status == "failed" and st.button("🔎 أعد المراجعة وحدها", key="rereview"):
+    if status == "failed" and review.get("error_kind") not in ("schema", "badreq", "nothink", "auth", "model") \
+            and st.button("🔎 أعد المراجعة وحدها", key="rereview"):
         run_review(res, st.session_state.original_query, llm.RETRY_MAX_TOKENS)
         st.rerun()
 
